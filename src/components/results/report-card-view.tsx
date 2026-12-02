@@ -7,21 +7,24 @@ import { AlertTriangle, CheckCircle2, Lock, Printer, School, ShieldCheck } from 
 import { buttonClassName } from "@/components/ui/button";
 import { formatGhanaDate } from "@/lib/format";
 import { formatGradePercent } from "@/lib/grading";
-import type { ReportCardWorkspaceData } from "@/server/services/results";
+import type { FinalizedResultsHistoryData, ReportCardWorkspaceData } from "@/server/services/results";
 
 type Props = {
   data: ReportCardWorkspaceData;
   selectedStudentId: string;
   selectedTermId: string;
+  history: FinalizedResultsHistoryData;
 };
 
-export function ReportCardView({ data, selectedStudentId, selectedTermId }: Props) {
+export function ReportCardView({ data, selectedStudentId, selectedTermId, history }: Props) {
   const router = useRouter();
   const [studentId, setStudentId] = useState(selectedStudentId);
   const [termId, setTermId] = useState(selectedTermId);
   const { selectedStudent, selectedTerm, entries, attendance, overallPercentage } = data;
   const publishedCount = entries.filter((entry) => entry.publishedAt).length;
   const signedOffCount = entries.filter((entry) => entry.signedOffAt).length;
+  const awaitingSignOff = history.finalizations.filter((snapshot) => !snapshot.signedOffAt).length;
+  const awaitingPublish = history.finalizations.filter((snapshot) => snapshot.signedOffAt && !snapshot.publishedAt).length;
 
   function submitSelection(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -69,6 +72,26 @@ export function ReportCardView({ data, selectedStudentId, selectedTermId }: Prop
       </div>
 
       {data.message && <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900 print:hidden"><AlertTriangle size={16} className="mt-0.5 shrink-0" /><p>{data.message}</p></div>}
+
+      {history.finalizations.length > 0 && <details className="rounded-2xl border border-slate-200/80 bg-white p-4 text-xs shadow-sm print:hidden" open={!entries.length}>
+        <summary className="cursor-pointer list-none text-sm font-bold text-navy-900">{history.finalizations.length.toLocaleString("en-GH")} finalized snapshot{history.finalizations.length === 1 ? "" : "s"} {history.isSchoolLeader ? "in this school" : "in your assigned classes"}
+          <span className="mt-1 block text-[10px] font-normal leading-5 text-slate-500">{awaitingSignOff > 0 || awaitingPublish > 0 ? `${awaitingSignOff} waiting for a teacher remark or sign-off · ${awaitingPublish} signed off but not published.` : "Every snapshot visible here is signed off and published."} Reopening a snapshot on the Results page withdraws its sign-off and publication.</span>
+        </summary>
+        <div className="mt-3 overflow-x-auto">
+          <table className="w-full min-w-[620px] text-left text-[11px]">
+            <thead><tr className="border-b border-slate-100 text-[9px] uppercase tracking-wider text-slate-400"><th className="pb-2 font-semibold">Class · subject</th><th className="pb-2 font-semibold">Term</th><th className="pb-2 font-semibold">Students</th><th className="pb-2 font-semibold">Complete</th><th className="pb-2 font-semibold">State</th></tr></thead>
+            <tbody>
+              {history.finalizations.map((snapshot) => <tr key={snapshot.id} className="border-b border-slate-50 last:border-0">
+                <td className="py-2 pr-3"><p className="font-semibold text-slate-800">{snapshot.subjectName}</p><p className="mt-0.5 text-[10px] text-slate-400">{snapshot.className}{snapshot.classStream ? ` ${snapshot.classStream}` : ""}</p></td>
+                <td className="py-2 pr-3 text-slate-600">{snapshot.termName}<p className="mt-0.5 text-[10px] text-slate-400">{snapshot.academicYearName}</p></td>
+                <td className="py-2 pr-3 text-slate-600">{snapshot.studentCount.toLocaleString("en-GH")}</td>
+                <td className="py-2 pr-3 text-slate-600">{snapshot.completeCount} of {snapshot.studentCount}{snapshot.incompleteCount ? ` · ${snapshot.incompleteCount} incomplete` : ""}</td>
+                <td className="py-2"><span className={`inline-flex rounded-full px-2 py-1 text-[10px] font-semibold ${snapshot.publishedAt ? "bg-blue-50 text-blue-700" : snapshot.signedOffAt ? "bg-teal-50 text-teal-700" : "bg-amber-50 text-amber-800"}`}>{snapshot.publishedAt ? "Published" : snapshot.signedOffAt ? "Signed off" : "Needs sign-off"}</span></td>
+              </tr>)}
+            </tbody>
+          </table>
+        </div>
+      </details>}
 
       {selectedStudent && selectedTerm && entries.length > 0 && <article className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm print:border-0 print:shadow-none">
         <header className="border-b border-slate-100 px-4 py-4 sm:px-6 print:px-0">

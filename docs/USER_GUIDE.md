@@ -90,6 +90,7 @@ To finalize, choose **Finalize term results** for the selected class and subject
 1. Open **Report cards**. School Admins, Headteachers, and assigned Teachers can use it; Bursars and Parents cannot.
 2. Choose a student and a term that has finalized snapshots, then **Load report card**. The card lists every subject the student has a finalized snapshot for — class, marks recorded, weighted average, grade, the teacher remark, moderation and headteacher comments, and whether the snapshot is finalized, signed off, or published — plus the overall average and the term attendance roll-up.
 3. Use **Print report card** for a paper or PDF copy (the app chrome is hidden when printing) or **Download CSV** for a spreadsheet copy. A teacher only sees subjects assigned to them; school leadership sees all subjects in the school.
+4. The **finalized snapshot** list under the picker shows every snapshot you may see with its student count, complete/incomplete count, and whether it still needs sign-off or publication. It is a progress checklist for leadership — nothing is sent to families from this page.
 4. Both the view and the CSV export are audit-logged and stay inside the school tenant. Report cards are staff documents while the parent portal remains unimplemented.
 
 ### Dashboard
