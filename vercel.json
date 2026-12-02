@@ -1,0 +1,3 @@
+{
+  "buildCommand": "npm run db:deploy && DEMO_RESEED=akosua-demo npx tsx scripts/demo/apply-seed.ts --replace && npm run build"
+}
