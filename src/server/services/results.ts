@@ -1,6 +1,6 @@
 import type { SchoolRole } from "@/lib/roles";
 import { accraDateKey } from "@/lib/format";
-import { calculateEqualWeightTermResult, formatGradePercent } from "@/lib/grading";
+import { calculateWeightedTermResult, formatGradePercent } from "@/lib/grading";
 import { withTenantContext } from "@/lib/tenancy/context";
 
 type ActiveYearRow = {
@@ -35,6 +35,7 @@ type AssessmentRow = {
   title: string;
   assessmentDate: string;
   maxScore: string;
+  weightBasisPoints: number;
   scoreCount: number;
 };
 
@@ -50,6 +51,7 @@ type TermScoreRow = {
   fullName: string;
   admissionNumber: string;
   maximum: string;
+  weightBasisPoints: number;
   score: string | null;
 };
 
@@ -64,6 +66,9 @@ type TermResultRow = {
   averagePercentage: string | null;
   gradeLabel: string | null;
   status: "COMPLETE" | "INCOMPLETE";
+  teacherComment?: string | null;
+  moderationComment?: string | null;
+  headteacherComment?: string | null;
 };
 
 type FinalizationRow = {
@@ -75,6 +80,9 @@ type FinalizationRow = {
   incompleteCount: number;
   finalizedAt: string;
   reopenedAt: string | null;
+  publishedAt: string | null;
+  signedOffAt: string | null;
+  signOffNote: string | null;
 };
 
 type FinalizationEntryRow = {
@@ -87,6 +95,10 @@ type FinalizationEntryRow = {
   averageBasisPoints: number | null;
   gradeLabel: string | null;
   status: "COMPLETE" | "INCOMPLETE";
+  teacherComment: string | null;
+  moderationComment: string | null;
+  headteacherComment: string | null;
+  signedOffAt?: string | null;
 };
 
 export async function getResultsWorkspace({
@@ -199,6 +211,7 @@ export async function getResultsWorkspace({
           assessment."title",
           assessment."assessmentDate"::text AS "assessmentDate",
           assessment."maxScore"::text AS "maxScore",
+          assessment."weightBasisPoints",
           COUNT(score."id")::int AS "scoreCount"
         FROM "Assessment" AS assessment
         LEFT JOIN "AssessmentScore" AS score
@@ -264,7 +277,10 @@ export async function getResultsWorkspace({
           "completeCount",
           "incompleteCount",
           "finalizedAt"::text AS "finalizedAt",
-          "reopenedAt"::text AS "reopenedAt"
+          "reopenedAt"::text AS "reopenedAt",
+          "publishedAt"::text AS "publishedAt",
+          "signedOffAt"::text AS "signedOffAt",
+          "signOffNote"
         FROM "TermResultFinalization"
         WHERE "schoolId" = ${schoolId}::uuid
           AND "classId" = ${selectedCourse.classId}::uuid
@@ -289,7 +305,10 @@ export async function getResultsWorkspace({
           "missingCount",
           "averageBasisPoints",
           "gradeLabel",
-          "status"
+          "status",
+          "teacherComment",
+          "moderationComment",
+          "headteacherComment"
         FROM "TermResultFinalizationEntry"
         WHERE "schoolId" = ${schoolId}::uuid
           AND "finalizationId" = ${finalization.id}::uuid
@@ -311,6 +330,7 @@ export async function getResultsWorkspace({
             student."fullName",
             student."admissionNumber",
             assessment."maxScore"::text AS "maximum",
+            assessment."weightBasisPoints",
             score."score"::text AS "score"
           FROM "Assessment" AS assessment
           JOIN "StudentEnrollment" AS enrollment
@@ -338,14 +358,14 @@ export async function getResultsWorkspace({
         if (termScoreRows.length > 50_000) {
           termResultsMessage = "Term results are unavailable because this course exceeds the 500-student and 100-assessment calculation limit.";
         } else {
-          const groupedRows = new Map<string, { fullName: string; admissionNumber: string; marks: Array<{ score: string | null; maximum: string }> }>();
+          const groupedRows = new Map<string, { fullName: string; admissionNumber: string; marks: Array<{ score: string | null; maximum: string; weightBasisPoints: number }> }>();
           for (const row of termScoreRows) {
             const group = groupedRows.get(row.studentId);
-            if (group) group.marks.push({ score: row.score, maximum: row.maximum });
+            if (group) group.marks.push({ score: row.score, maximum: row.maximum, weightBasisPoints: row.weightBasisPoints });
             else groupedRows.set(row.studentId, {
               fullName: row.fullName,
               admissionNumber: row.admissionNumber,
-              marks: [{ score: row.score, maximum: row.maximum }],
+              marks: [{ score: row.score, maximum: row.maximum, weightBasisPoints: row.weightBasisPoints }],
             });
           }
           if (groupedRows.size > 500) {
@@ -354,7 +374,7 @@ export async function getResultsWorkspace({
             termResultsMessage = "No active students are enrolled in this course on any assessment date.";
           } else {
             termResults = [...groupedRows.entries()].map(([studentId, group]) => {
-              const result = calculateEqualWeightTermResult(group.marks, gradeBands);
+              const result = calculateWeightedTermResult(group.marks, gradeBands);
               if (!result) throw new Error("An eligible term-result row must contain at least one assessment.");
               return {
                 studentId,
@@ -399,3 +419,291 @@ export async function getResultsWorkspace({
 }
 
 export type ResultsWorkspaceData = Awaited<ReturnType<typeof getResultsWorkspace>>;
+
+type FinalizationHistoryRow = {
+  id: string;
+  status: "FINALIZED" | "REOPENED";
+  className: string;
+  classStream: string;
+  subjectName: string;
+  termName: string;
+  academicYearName: string;
+  assessmentCount: number;
+  studentCount: number;
+  completeCount: number;
+  incompleteCount: number;
+  finalizedAt: string;
+  signedOffAt: string | null;
+  publishedAt: string | null;
+};
+
+/**
+ * Every term-result snapshot a staff member may see, with the sign-off and
+ * publication state leaders use to decide what still needs attention.
+ */
+export async function getFinalizedResultsHistory({
+  schoolId,
+  membershipId,
+  roles,
+}: {
+  schoolId: string;
+  membershipId: string;
+  roles: SchoolRole[];
+}) {
+  return withTenantContext(schoolId, async (tx) => {
+    const isSchoolLeader = roles.some((role) => role === "SCHOOL_ADMIN" || role === "HEADTEACHER");
+    const rows = await tx.$queryRaw<FinalizationHistoryRow[]>`
+      SELECT
+        finalization."id",
+        finalization."status",
+        school_class."name" AS "className",
+        school_class."stream" AS "classStream",
+        subject."name" AS "subjectName",
+        term."name" AS "termName",
+        year."name" AS "academicYearName",
+        finalization."assessmentCount",
+        finalization."studentCount",
+        finalization."completeCount",
+        finalization."incompleteCount",
+        finalization."finalizedAt"::text AS "finalizedAt",
+        finalization."signedOffAt"::text AS "signedOffAt",
+        finalization."publishedAt"::text AS "publishedAt"
+      FROM "TermResultFinalization" AS finalization
+      JOIN "SchoolClass" AS school_class
+        ON school_class."id" = finalization."classId" AND school_class."schoolId" = finalization."schoolId"
+      JOIN "Subject" AS subject
+        ON subject."id" = finalization."subjectId" AND subject."schoolId" = finalization."schoolId"
+      JOIN "Term" AS term
+        ON term."id" = finalization."termId" AND term."schoolId" = finalization."schoolId"
+      JOIN "AcademicYear" AS year
+        ON year."id" = finalization."academicYearId" AND year."schoolId" = finalization."schoolId"
+      WHERE finalization."schoolId" = ${schoolId}::uuid
+        AND (
+          ${isSchoolLeader}::boolean = true
+          OR EXISTS (
+            SELECT 1
+            FROM "ClassSubjectAssignment" AS assignment
+            JOIN "TeacherProfile" AS teacher
+              ON teacher."id" = assignment."teacherProfileId" AND teacher."schoolId" = assignment."schoolId"
+            WHERE assignment."schoolId" = finalization."schoolId"
+              AND assignment."academicYearId" = finalization."academicYearId"
+              AND assignment."classId" = finalization."classId"
+              AND assignment."subjectId" = finalization."subjectId"
+              AND teacher."membershipId" = ${membershipId}::uuid
+          )
+        )
+      ORDER BY year."startsOn" DESC, term."startsOn" DESC, school_class."name", subject."name"
+      LIMIT 200
+    `;
+    return { finalizations: rows, isSchoolLeader };
+  });
+}
+
+export type FinalizedResultsHistoryData = Awaited<ReturnType<typeof getFinalizedResultsHistory>>;
+
+type ReportCardEntryRow = {
+  subjectName: string;
+  className: string;
+  classStream: string;
+  assessmentCount: number;
+  completedCount: number;
+  missingCount: number;
+  averageBasisPoints: number | null;
+  gradeLabel: string | null;
+  status: "COMPLETE" | "INCOMPLETE";
+  teacherComment: string | null;
+  moderationComment: string | null;
+  headteacherComment: string | null;
+  publishedAt: string | null;
+  signedOffAt: string | null;
+};
+
+type ReportCardStudentRow = {
+  id: string;
+  fullName: string;
+  admissionNumber: string;
+  className: string;
+  classStream: string;
+  hasResults: boolean;
+};
+
+type ReportCardTermRow = {
+  id: string;
+  name: string;
+  academicYearName: string;
+  startsOn: string;
+  endsOn: string;
+  snapshotCount: number;
+  publishedCount: number;
+};
+
+/**
+ * One printable term report card for a student: every finalized class and subject
+ * snapshot for the term, the frozen average and grade, the recorded comments, and
+ * the term attendance roll-up. Staff see every snapshot; the published flag tells
+ * them whether parents can already see it.
+ */
+export async function getReportCardWorkspace({
+  schoolId,
+  membershipId,
+  roles,
+  requestedStudentId,
+  requestedTermId,
+}: {
+  schoolId: string;
+  membershipId: string;
+  roles: SchoolRole[];
+  requestedStudentId?: string;
+  requestedTermId?: string;
+}) {
+  return withTenantContext(schoolId, async (tx) => {
+    const isSchoolLeader = roles.some((role) => role === "SCHOOL_ADMIN" || role === "HEADTEACHER");
+    const schoolRows = await tx.$queryRaw<Array<{ name: string }>>`
+      SELECT "name" FROM "School" WHERE "id" = ${schoolId}::uuid LIMIT 1
+    `;
+    const school = schoolRows[0] ?? null;
+    const students = await tx.$queryRaw<ReportCardStudentRow[]>`
+      SELECT
+        student."id",
+        student."fullName",
+        student."admissionNumber",
+        school_class."name" AS "className",
+        school_class."stream" AS "classStream",
+        EXISTS (
+          SELECT 1
+          FROM "TermResultFinalizationEntry" AS entry
+          WHERE entry."schoolId" = student."schoolId" AND entry."studentId" = student."id"
+        ) AS "hasResults"
+      FROM "Student" AS student
+      LEFT JOIN "StudentEnrollment" AS enrollment
+        ON enrollment."schoolId" = student."schoolId"
+        AND enrollment."studentId" = student."id"
+        AND enrollment."isCurrent" = true
+        AND enrollment."status" = 'ACTIVE'
+      LEFT JOIN "SchoolClass" AS school_class
+        ON school_class."id" = enrollment."classId" AND school_class."schoolId" = enrollment."schoolId"
+      WHERE student."schoolId" = ${schoolId}::uuid AND student."status" = 'ACTIVE'
+      ORDER BY student."fullName", student."admissionNumber"
+      LIMIT 501
+    `;
+    const termRows = await tx.$queryRaw<ReportCardTermRow[]>`
+      SELECT
+        term."id",
+        term."name",
+        year."name" AS "academicYearName",
+        term."startsOn"::text AS "startsOn",
+        term."endsOn"::text AS "endsOn",
+        COUNT(finalization."id")::int AS "snapshotCount",
+        COUNT(finalization."publishedAt")::int AS "publishedCount"
+      FROM "Term" AS term
+      JOIN "AcademicYear" AS year
+        ON year."id" = term."academicYearId" AND year."schoolId" = term."schoolId"
+      LEFT JOIN "TermResultFinalization" AS finalization
+        ON finalization."schoolId" = term."schoolId" AND finalization."termId" = term."id"
+      GROUP BY term."id", term."name", year."name", term."startsOn"
+      HAVING COUNT(finalization."id") > 0
+      ORDER BY term."startsOn" DESC, year."name" DESC, term."name"
+      LIMIT 60
+    `;
+    const terms = termRows.slice(0, 60);
+    const selectedTerm = terms.find((term) => term.id === requestedTermId) ?? terms[0] ?? null;
+    const tooManyStudents = students.length > 500;
+    const selectableStudents = students.slice(0, 500);
+    const selectedStudent = selectableStudents.find((student) => student.id === requestedStudentId)
+      ?? selectableStudents.find((student) => student.hasResults)
+      ?? null;
+
+    let entries: ReportCardEntryRow[] = [];
+    const attendance = { present: 0, absent: 0, late: 0, excused: 0, totalDays: 0 };
+    let message: string | null = null;
+    if (!terms.length) message = "No term results have been finalized yet. Finalize a class and subject snapshot before printing report cards.";
+    else if (tooManyStudents) message = "This school has more than 500 active students, so report cards are limited to the first 500 in alphabetical order. Ask support before printing cards for a whole year group.";
+    else if (!selectedStudent) message = "No active student with finalized results is available. Choose a student with finalized marks.";
+    else {
+      entries = await tx.$queryRaw<ReportCardEntryRow[]>`
+        SELECT
+          subject."name" AS "subjectName",
+          school_class."name" AS "className",
+          school_class."stream" AS "classStream",
+          entry."assessmentCount",
+          entry."completedCount",
+          entry."missingCount",
+          entry."averageBasisPoints",
+          entry."gradeLabel",
+          entry."status",
+          entry."teacherComment",
+          entry."moderationComment",
+          entry."headteacherComment",
+          finalization."publishedAt"::text AS "publishedAt",
+          finalization."signedOffAt"::text AS "signedOffAt"
+        FROM "TermResultFinalizationEntry" AS entry
+        JOIN "TermResultFinalization" AS finalization
+          ON finalization."id" = entry."finalizationId" AND finalization."schoolId" = entry."schoolId"
+        JOIN "Subject" AS subject
+          ON subject."id" = finalization."subjectId" AND subject."schoolId" = finalization."schoolId"
+        JOIN "SchoolClass" AS school_class
+          ON school_class."id" = finalization."classId" AND school_class."schoolId" = finalization."schoolId"
+        WHERE entry."schoolId" = ${schoolId}::uuid
+          AND entry."studentId" = ${selectedStudent.id}::uuid
+          AND finalization."termId" = ${selectedTerm!.id}::uuid
+          AND finalization."status" = 'FINALIZED'
+          AND (
+            ${isSchoolLeader}::boolean = true
+            OR EXISTS (
+              SELECT 1
+              FROM "ClassSubjectAssignment" AS assignment
+              JOIN "TeacherProfile" AS teacher
+                ON teacher."id" = assignment."teacherProfileId" AND teacher."schoolId" = assignment."schoolId"
+              WHERE assignment."schoolId" = finalization."schoolId"
+                AND assignment."academicYearId" = finalization."academicYearId"
+                AND assignment."classId" = finalization."classId"
+                AND assignment."subjectId" = finalization."subjectId"
+                AND teacher."membershipId" = ${membershipId}::uuid
+            )
+          )
+        ORDER BY subject."name"
+      `;
+      if (!entries.length) {
+        message = `No finalized subject results are visible for ${selectedStudent.fullName} in ${selectedTerm!.name}. Teachers only see snapshots for their assigned class and subject.`;
+      } else {
+        const attendanceRows = await tx.$queryRaw<Array<{ status: string; recordCount: number }>>`
+          SELECT "status"::text AS "status", COUNT(*)::int AS "recordCount"
+          FROM "AttendanceRecord"
+          WHERE "schoolId" = ${schoolId}::uuid
+            AND "studentId" = ${selectedStudent.id}::uuid
+            AND "attendanceDate" >= ${selectedTerm!.startsOn}::date
+            AND "attendanceDate" <= ${selectedTerm!.endsOn}::date
+          GROUP BY "status"
+        `;
+        for (const row of attendanceRows) {
+          attendance.totalDays += row.recordCount;
+          if (row.status === "PRESENT") attendance.present = row.recordCount;
+          if (row.status === "ABSENT") attendance.absent = row.recordCount;
+          if (row.status === "LATE") attendance.late = row.recordCount;
+          if (row.status === "EXCUSED") attendance.excused = row.recordCount;
+        }
+      }
+    }
+
+    const gradedEntries = entries.filter((entry) => entry.averageBasisPoints !== null);
+    const overallBasisPoints = gradedEntries.length
+      ? Math.round(gradedEntries.reduce((total, entry) => total + (entry.averageBasisPoints ?? 0), 0) / gradedEntries.length)
+      : null;
+
+    return {
+      schoolName: school?.name ?? "",
+      students: selectableStudents,
+      terms,
+      selectedStudent,
+      selectedTerm,
+      entries,
+      attendance,
+      overallBasisPoints,
+      overallPercentage: overallBasisPoints === null ? null : formatGradePercent(overallBasisPoints),
+      isSchoolLeader,
+      message,
+    };
+  });
+}
+
+export type ReportCardWorkspaceData = Awaited<ReturnType<typeof getReportCardWorkspace>>;

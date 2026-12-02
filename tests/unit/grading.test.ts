@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   calculateAssessmentGrade,
   calculateEqualWeightTermResult,
+  calculateWeightedTermResult,
+  formatAssessmentWeight,
   formatGradePercent,
+  parseAssessmentWeight,
   parseMinimumGradePercent,
   type GradeBand,
 } from "@/lib/grading";
@@ -113,5 +116,64 @@ describe("school-configured assessment grades", () => {
 
   it("returns no term result when the student was eligible for no assessments", () => {
     expect(calculateEqualWeightTermResult([], bands)).toBeNull();
+  });
+});
+
+describe("configurable assessment weights", () => {
+  it("parses weights to basis points and formats them back", () => {
+    expect(parseAssessmentWeight("1")).toBe(10_000);
+    expect(parseAssessmentWeight("0.5")).toBe(5_000);
+    expect(parseAssessmentWeight("2.25")).toBe(22_500);
+    expect(parseAssessmentWeight("10.00")).toBe(100_000);
+    expect(formatAssessmentWeight(10_000)).toBe("1");
+    expect(formatAssessmentWeight(5_000)).toBe("0.5");
+    expect(formatAssessmentWeight(22_500)).toBe("2.25");
+    expect(formatAssessmentWeight(100)).toBe("0.01");
+  });
+
+  it.each(["0", "0.001", "10.01", "-1", "1e2", "01.5", "abc", " "])(
+    "rejects an invalid assessment weight %j",
+    (value) => {
+      expect(() => parseAssessmentWeight(value)).toThrow();
+    },
+  );
+
+  it("weights a heavier examination more than a lightly weighted quiz", () => {
+    const result = calculateWeightedTermResult([
+      { score: "50", maximum: "100", weightBasisPoints: 10_000 },
+      { score: "18", maximum: "20", weightBasisPoints: 30_000 },
+    ], bands);
+    expect(result).toMatchObject({
+      status: "COMPLETE",
+      assessmentCount: 2,
+      completedCount: 2,
+      missingCount: 0,
+      averageBasisPoints: 8_000,
+      averagePercentage: "80.00",
+      gradeLabel: "Distinction",
+    });
+  });
+
+  it("treats a missing weight as equal weight", () => {
+    expect(calculateWeightedTermResult([
+      { score: "40", maximum: "80" },
+      { score: "70", maximum: "100" },
+    ], bands)).toEqual(calculateEqualWeightTermResult([
+      { score: "40", maximum: "80" },
+      { score: "70", maximum: "100" },
+    ], bands));
+  });
+
+  it("keeps an incomplete result when any weighted assessment is missing a mark", () => {
+    expect(calculateWeightedTermResult([
+      { score: "90", maximum: "100", weightBasisPoints: 50_000 },
+      { score: null, maximum: "10", weightBasisPoints: 100 },
+    ], bands)).toMatchObject({ status: "INCOMPLETE", completedCount: 1, missingCount: 1 });
+  });
+
+  it("rejects an out-of-range stored weight instead of guessing", () => {
+    expect(() => calculateWeightedTermResult([
+      { score: "10", maximum: "10", weightBasisPoints: 0 },
+    ], bands)).toThrow();
   });
 });

@@ -27,6 +27,11 @@ export default async function StudentsPage() {
             orderBy: { startsOn: "desc" },
             include: { schoolClass: { select: { name: true, stream: true } }, academicYear: { select: { name: true } } },
           },
+          photos: {
+            take: 1,
+            orderBy: { updatedAt: "desc" },
+            select: { id: true, updatedAt: true },
+          },
           guardians: {
             orderBy: [{ isPrimary: "desc" }],
             include: {

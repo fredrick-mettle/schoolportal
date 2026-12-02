@@ -11,7 +11,35 @@ export type GradeBand = {
 export type TermAssessmentMark = {
   score: string | null;
   maximum: string;
+  weightBasisPoints?: number;
 };
+
+export const DEFAULT_ASSESSMENT_WEIGHT_BASIS_POINTS = 10_000;
+export const MAX_ASSESSMENT_WEIGHT_BASIS_POINTS = 100_000;
+export const MIN_ASSESSMENT_WEIGHT_BASIS_POINTS = 100;
+export const ASSESSMENT_WEIGHT_PATTERN = /^(?:10(?:\.0{1,2})?|(?:0\.\d{1,2}|[1-9](?:\.\d{1,2})?))$/;
+
+export function parseAssessmentWeight(value: string) {
+  const normalized = value.trim();
+  if (!ASSESSMENT_WEIGHT_PATTERN.test(normalized)) {
+    throw new Error("Enter an assessment weight from 0.01 to 10.00.");
+  }
+  const [whole = "0", fraction = ""] = normalized.split(".");
+  const basisPoints = Number(BigInt(whole) * 10_000n + BigInt((fraction + "0000").slice(0, 4)));
+  if (!Number.isInteger(basisPoints) || basisPoints < MIN_ASSESSMENT_WEIGHT_BASIS_POINTS || basisPoints > MAX_ASSESSMENT_WEIGHT_BASIS_POINTS) {
+    throw new Error("Enter an assessment weight from 0.01 to 10.00.");
+  }
+  return basisPoints;
+}
+
+export function formatAssessmentWeight(basisPoints: number) {
+  if (!Number.isInteger(basisPoints) || basisPoints < MIN_ASSESSMENT_WEIGHT_BASIS_POINTS || basisPoints > MAX_ASSESSMENT_WEIGHT_BASIS_POINTS) {
+    throw new Error("Assessment weight is outside the supported range.");
+  }
+  const whole = Math.floor(basisPoints / 10_000);
+  const fraction = String(basisPoints % 10_000).padStart(4, "0").replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : String(whole);
+}
 
 export function parseMinimumGradePercent(value: string) {
   const normalized = value.trim();
@@ -63,23 +91,31 @@ export function calculateAssessmentGrade(score: string, maximum: string, bands: 
 }
 
 /**
- * Calculate an equal-weight term result from marks for the assessments a student
- * was eligible to take. Any missing eligible mark makes the result incomplete.
- * Individual assessment percentages are rounded to 0.01% before averaging; the
- * average is then rounded half-up to 0.01% and graded with the same school scale.
+ * Calculate a term result from marks for the assessments a student was
+ * eligible to take. Any missing eligible mark makes the result incomplete.
+ * Individual assessment percentages are rounded to 0.01% before averaging;
+ * the average is then rounded half-up to 0.01% and graded with the same
+ * school scale. Assessments default to equal weight (1.0) unless a school
+ * sets a per-assessment weight.
  */
-export function calculateEqualWeightTermResult(marks: TermAssessmentMark[], bands: GradeBand[]) {
+export function calculateWeightedTermResult(marks: TermAssessmentMark[], bands: GradeBand[]) {
   if (!marks.length) return null;
 
   let completedCount = 0;
   let missingCount = 0;
-  let percentageBasisPointTotal = 0n;
+  let weightedTotal = 0n;
+  let weightTotal = 0n;
   for (const mark of marks) {
+    const weight = mark.weightBasisPoints ?? DEFAULT_ASSESSMENT_WEIGHT_BASIS_POINTS;
+    if (!Number.isInteger(weight) || weight < MIN_ASSESSMENT_WEIGHT_BASIS_POINTS || weight > MAX_ASSESSMENT_WEIGHT_BASIS_POINTS) {
+      throw new Error("Assessment weight is outside the supported range.");
+    }
     if (mark.score === null || !mark.score.trim()) {
       missingCount += 1;
       continue;
     }
-    percentageBasisPointTotal += BigInt(assessmentPercentBasisPoints(mark.score, mark.maximum));
+    weightedTotal += BigInt(assessmentPercentBasisPoints(mark.score, mark.maximum)) * BigInt(weight);
+    weightTotal += BigInt(weight);
     completedCount += 1;
   }
 
@@ -96,9 +132,7 @@ export function calculateEqualWeightTermResult(marks: TermAssessmentMark[], band
     };
   }
 
-  const averageBasisPoints = Number(
-    (percentageBasisPointTotal + BigInt(assessmentCount) / 2n) / BigInt(assessmentCount),
-  );
+  const averageBasisPoints = Number((weightedTotal + weightTotal / 2n) / weightTotal);
   return {
     status: "COMPLETE" as const,
     assessmentCount,
@@ -108,4 +142,12 @@ export function calculateEqualWeightTermResult(marks: TermAssessmentMark[], band
     averagePercentage: formatGradePercent(averageBasisPoints),
     gradeLabel: gradeLabelForPercentage(averageBasisPoints, bands),
   };
+}
+
+/** Equal-weight term result: every eligible assessment counts the same. */
+export function calculateEqualWeightTermResult(marks: TermAssessmentMark[], bands: GradeBand[]) {
+  return calculateWeightedTermResult(
+    marks.map((mark) => ({ ...mark, weightBasisPoints: DEFAULT_ASSESSMENT_WEIGHT_BASIS_POINTS })),
+    bands,
+  );
 }

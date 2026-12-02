@@ -411,6 +411,130 @@ describe("PostgreSQL tenant isolation policies", () => {
     }
   });
 
+  it("enforces Phase 11 weighting, publication, discount, reversal, and photo rules", async () => {
+    const db = await createMigratedDatabase();
+    try {
+      await db.exec(`
+        INSERT INTO "AcademicYear" ("id", "schoolId", "name", "startsOn", "endsOn", "status", "createdAt") VALUES
+          ('c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1', '${schoolOne}', '2026/2027', '2026-09-01', '2027-07-31', 'ACTIVE', now()),
+          ('d1d1d1d1-d1d1-4d1d-8d1d-d1d1d1d1d1d1', '${schoolTwo}', '2026/2027', '2026-09-01', '2027-07-31', 'ACTIVE', now());
+        INSERT INTO "Term" ("id", "schoolId", "academicYearId", "termNumber", "name", "startsOn", "endsOn", "status", "createdAt") VALUES
+          ('c2c2c2c2-c2c2-4c2c-8c2c-c2c2c2c2c2c2', '${schoolOne}', 'c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1', 1, 'Term 1', '2026-09-01', '2026-12-18', 'ACTIVE', now()),
+          ('d2d2d2d2-d2d2-4d2d-8d2d-d2d2d2d2d2d2', '${schoolTwo}', 'd1d1d1d1-d1d1-4d1d-8d1d-d1d1d1d1d1d1', 1, 'Term 1', '2026-09-01', '2026-12-18', 'ACTIVE', now());
+        INSERT INTO "Subject" ("id", "schoolId", "name", "isActive", "createdAt") VALUES
+          ('c3c3c3c3-c3c3-4c3a-8c3a-c3c3c3c3c3c3', '${schoolOne}', 'Science', true, now()),
+          ('d3d3d3d3-d3d3-4d3d-8d3d-d3d3d3d3d3d3', '${schoolTwo}', 'Science', true, now());
+        INSERT INTO "Student" ("id", "schoolId", "admissionNumber", "fullName", "createdAt", "updatedAt") VALUES
+          ('c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', '${schoolOne}', 'PHASE-11', 'Weighted Learner', now(), now()),
+          ('d4d4d4d4-d4d4-4d4d-8d4d-d4d4d4d4d4d4', '${schoolTwo}', 'PHASE-12', 'Other Tenant Learner', now(), now());
+        INSERT INTO "StudentInvoice" ("id", "schoolId", "studentId", "classId", "termId", "invoiceNumber", "totalAmount", "amountPaid", "status", "createdAt", "updatedAt") VALUES
+          ('c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5', '${schoolOne}', 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', 'c2c2c2c2-c2c2-4c2c-8c2c-c2c2c2c2c2c2', 'BAL-001', '100.00', '0.00', 'UNPAID', now(), now()),
+          ('d5d5d5d5-d5d5-4d5d-8d5d-d5d5d5d5d5d5', '${schoolTwo}', 'd4d4d4d4-d4d4-4d4d-8d4d-d4d4d4d4d4d4', 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2', 'd2d2d2d2-d2d2-4d2d-8d2d-d2d2d2d2d2d2', 'BAL-002', '80.00', '0.00', 'UNPAID', now(), now());
+      `);
+
+      await expect(db.exec(`
+        INSERT INTO "Assessment" ("id", "schoolId", "classId", "subjectId", "termId", "title", "assessmentDate", "maxScore", "weightBasisPoints", "createdByMembershipId", "createdAt", "updatedAt")
+        VALUES ('c6c6c6c6-c6c6-4c6c-8c6c-c6c6c6c6c6c6', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', 'c3c3c3c3-c3c3-4c3a-8c3a-c3c3c3c3c3c3', 'c2c2c2c2-c2c2-4c2c-8c2c-c2c2c2c2c2c2', 'Zero weight', '2026-12-01', '20.00', 0, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `)).rejects.toThrow();
+      await expect(db.exec(`
+        INSERT INTO "Assessment" ("id", "schoolId", "classId", "subjectId", "termId", "title", "assessmentDate", "maxScore", "weightBasisPoints", "createdByMembershipId", "createdAt", "updatedAt")
+        VALUES ('c7c7c7c7-c7c7-4c7c-8c7c-c7c7c7c7c7c7', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', 'c3c3c3c3-c3c3-4c3a-8c3a-c3c3c3c3c3c3', 'c2c2c2c2-c2c2-4c2c-8c2c-c2c2c2c2c2c2', 'Heavy exam', '2026-12-05', '100.00', 30000, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `)).resolves.toBeDefined();
+
+      await expect(db.exec(`
+        UPDATE "StudentInvoice" SET "discountAmount" = '40.00', "updatedAt" = now()
+        WHERE "id" = 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5';
+      `)).rejects.toThrow();
+      await expect(db.exec(`
+        UPDATE "StudentInvoice" SET "discountAmount" = '100.00', "discountReason" = 'Full waiver', "updatedAt" = now()
+        WHERE "id" = 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5';
+      `)).rejects.toThrow();
+      await db.exec(`
+        UPDATE "StudentInvoice" SET "discountAmount" = '60.00', "discountReason" = 'Scholarship round 2',
+          "amountPaid" = '40.00', "status" = 'PAID', "updatedAt" = now()
+        WHERE "id" = 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5';
+      `);
+      await expect(db.exec(`
+        UPDATE "StudentInvoice" SET "discountAmount" = '45.00', "updatedAt" = now()
+        WHERE "id" = 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5';
+      `)).rejects.toThrow();
+      await expect(db.exec(`
+        UPDATE "StudentInvoice" SET "discountAmount" = '0.00', "discountReason" = 'Kept anyway', "updatedAt" = now()
+        WHERE "id" = 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5';
+      `)).rejects.toThrow();
+      const discounted = await db.query<{ total: string; paid: string; status: string }>(`
+        SELECT "totalAmount"::text AS "total", "amountPaid"::text AS "paid", "status"::text AS "status"
+        FROM "StudentInvoice" WHERE "id" = 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5'
+      `);
+      expect(discounted.rows).toEqual([{ total: "100.00", paid: "40.00", status: "PAID" }]);
+
+      await db.exec(`
+        INSERT INTO "FeePayment" ("id", "schoolId", "studentId", "amount", "method", "receiptNumber", "paidAt", "createdAt")
+        VALUES ('d6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6', '${schoolOne}', 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', '40.00', 'CASH', 'RCP-PHASE11', now(), now());
+        INSERT INTO "PaymentAllocation" ("id", "schoolId", "paymentId", "invoiceId", "amount", "createdAt")
+        VALUES ('d7d7d7d7-d7d7-4d7d-8d7d-d7d7d7d7d7d7', '${schoolOne}', 'd6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6', 'c5c5c5c5-c5c5-4c5c-8c5c-c5c5c5c5c5c5', '40.00', now());
+      `);
+      await expect(db.exec(`UPDATE "FeePayment" SET "amount" = '35.00' WHERE "id" = 'd6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6'`)).rejects.toThrow();
+      await expect(db.exec(`DELETE FROM "FeePayment" WHERE "id" = 'd6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6'`)).rejects.toThrow();
+      await expect(db.exec(`
+        UPDATE "FeePayment" SET "status" = 'REVERSED', "updatedAt" = now() WHERE "id" = 'd6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6';
+      `)).rejects.toThrow();
+      await db.exec(`
+        UPDATE "FeePayment" SET "status" = 'REVERSED', "reversedAt" = now(), "reversedByMembershipId" = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', "reversalReason" = 'Duplicate entry'
+        WHERE "id" = 'd6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6';
+      `);
+      const reversed = await db.query<{ status: string; reversalReason: string }>(`
+        SELECT "status", "reversalReason" FROM "FeePayment" WHERE "id" = 'd6d6d6d6-d6d6-4d6d-8d6d-d6d6d6d6d6d6'
+      `);
+      expect(reversed.rows).toEqual([{ status: "REVERSED", reversalReason: "Duplicate entry" }]);
+
+      await db.exec(`
+        INSERT INTO "TermResultFinalization" ("id", "schoolId", "classId", "subjectId", "termId", "academicYearId", "status", "assessmentCount", "studentCount", "completeCount", "incompleteCount", "finalizedByMembershipId", "finalizedAt", "signedOffAt", "signedOffByMembershipId", "signOffNote", "createdAt", "updatedAt")
+        VALUES ('d8d8d8d8-d8d8-4d8d-8d8d-d8d8d8d8d8d8', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', 'c3c3c3c3-c3c3-4c3a-8c3a-c3c3c3c3c3c3', 'c2c2c2c2-c2c2-4c2c-8c2c-c2c2c2c2c2c2', 'c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1', 'FINALIZED', 1, 1, 1, 0, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now(), 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', 'Moderated with the panel', now(), now());
+        INSERT INTO "TermResultFinalizationEntry" ("id", "schoolId", "finalizationId", "studentId", "fullName", "admissionNumber", "assessmentCount", "completedCount", "missingCount", "averageBasisPoints", "gradeLabel", "status", "teacherComment", "createdAt")
+        VALUES ('d9d9d9d9-d9d9-4d9d-8d9d-d9d9d9d9d9d9', '${schoolOne}', 'd8d8d8d8-d8d8-4d8d-8d8d-d8d8d8d8d8d8', 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', 'Weighted Learner', 'PHASE-11', 1, 1, 0, 8000, NULL, 'COMPLETE', ' Works steadily. ', now());
+      `);
+      await expect(db.exec(`
+        UPDATE "TermResultFinalizationEntry" SET "teacherComment" = '   ' WHERE "id" = 'd9d9d9d9-d9d9-4d9d-8d9d-d9d9d9d9d9d9';
+      `)).rejects.toThrow();
+      await expect(db.exec(`
+        UPDATE "TermResultFinalization" SET "publishedAt" = now() WHERE "id" = 'd8d8d8d8-d8d8-4d8d-8d8d-d8d8d8d8d8d8';
+      `)).rejects.toThrow();
+      await db.exec(`
+        UPDATE "TermResultFinalization" SET "publishedAt" = now(), "publishedByMembershipId" = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1'
+        WHERE "id" = 'd8d8d8d8-d8d8-4d8d-8d8d-d8d8d8d8d8d8';
+      `);
+
+      await db.exec(`
+        INSERT INTO "StudentPhoto" ("id", "schoolId", "studentId", "mimeType", "sizeBytes", "data", "uploadedByMembershipId", "createdAt", "updatedAt")
+        VALUES ('e1e1e1e1-e1e1-4e1e-8e1e-e1e1e1e1e1e1', '${schoolOne}', 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', 'image/jpeg', 4, '\\xd8ffd9'::bytea, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `);
+      await expect(db.exec(`
+        INSERT INTO "StudentPhoto" ("id", "schoolId", "studentId", "mimeType", "sizeBytes", "data", "uploadedByMembershipId", "createdAt", "updatedAt")
+        VALUES ('e2e2e2e2-e2e2-4e2e-8e2e-e2e2e2e2e2e2', '${schoolOne}', 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', 'image/png', 8, '\\x89504e47'::bytea, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `)).rejects.toThrow();
+      await expect(db.exec(`
+        INSERT INTO "StudentPhoto" ("id", "schoolId", "studentId", "mimeType", "sizeBytes", "data", "uploadedByMembershipId", "createdAt", "updatedAt")
+        VALUES ('e3e3e3e3-e3e3-4e3e-8e3e-e3e3e3e3e3e3', '${schoolOne}', 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', 'image/gif', 4, '\\x47494638'::bytea, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `)).rejects.toThrow();
+      await expect(db.exec(`
+        INSERT INTO "StudentPhoto" ("id", "schoolId", "studentId", "mimeType", "sizeBytes", "data", "uploadedByMembershipId", "createdAt", "updatedAt")
+        VALUES ('e4e4e4e4-e4e4-4e4e-8e4e-e4e4e4e4e4e4', '${schoolOne}', 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4', 'image/jpeg', 2097153, '\\xd8ffd9'::bytea, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `)).rejects.toThrow();
+
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      const visiblePhotos = await db.query<{ studentId: string }>(`SELECT "studentId" FROM "StudentPhoto"`);
+      expect(visiblePhotos.rows).toEqual([{ studentId: 'c4c4c4c4-c4c4-4c4c-8c4c-c4c4c4c4c4c4' }]);
+      await expect(db.exec(`
+        INSERT INTO "StudentPhoto" ("id", "schoolId", "studentId", "mimeType", "sizeBytes", "data", "uploadedByMembershipId", "createdAt", "updatedAt")
+        VALUES ('e5e5e5e5-e5e5-4e5e-8e5e-e5e5e5e5e5e5', '${schoolTwo}', 'd4d4d4d4-d4d4-4d4d-8d4d-d4d4d4d4d4d4', 'image/jpeg', 4, '\\xd8ffd9'::bytea, 'ffffffff-ffff-4fff-8fff-fffffffffff2', now(), now());
+      `)).rejects.toThrow();
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
   it("limits authentication lookup to the user being authenticated", async () => {
     const db = await createMigratedDatabase();
     try {

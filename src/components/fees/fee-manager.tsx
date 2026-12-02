@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
   AlertTriangle,
+  BadgePercent,
   CheckCircle2,
   FileText,
   LoaderCircle,
@@ -14,6 +15,7 @@ import {
   Search,
   ShieldCheck,
   Trash2,
+  Undo2,
   Wallet,
 } from "lucide-react";
 import { buttonClassName } from "@/components/ui/button";
@@ -35,7 +37,7 @@ function newItem(key: string): FeeItemDraft {
 }
 
 function balanceCents(invoice: InvoiceData) {
-  const balance = parseGhsCents(invoice.totalAmount) - parseGhsCents(invoice.amountPaid);
+  const balance = parseGhsCents(invoice.totalAmount) - parseGhsCents(invoice.discountAmount) - parseGhsCents(invoice.amountPaid);
   return balance > 0n ? balance : 0n;
 }
 
@@ -67,6 +69,11 @@ export function FeeManager({ data }: { data: FeeManagementData }) {
   const [paymentReference, setPaymentReference] = useState("");
   const [paymentNote, setPaymentNote] = useState("");
   const [paymentRequestId, setPaymentRequestId] = useState("");
+  const [discountInvoiceId, setDiscountInvoiceId] = useState("");
+  const [discountAmount, setDiscountAmount] = useState("");
+  const [discountReason, setDiscountReason] = useState("");
+  const [reversalPaymentId, setReversalPaymentId] = useState("");
+  const [reversalReason, setReversalReason] = useState("");
 
   const selectedStructure = data.feeStructures.find((structure) => structure.id === selectedStructureId);
   const canDefineFees = data.classes.some((schoolClass) => schoolClass.isActive) && data.terms.some((term) => term.status !== "COMPLETED" && term.academicYearStatus !== "COMPLETED");
@@ -76,6 +83,9 @@ export function FeeManager({ data }: { data: FeeManagementData }) {
   const payableInvoices = visibleInvoices.filter((invoice) => (invoice.status === "UNPAID" || invoice.status === "PARTIAL") && balanceCents(invoice) > 0n);
   const selectedInvoice = payableInvoices.find((invoice) => invoice.id === selectedInvoiceId) ?? payableInvoices[0];
   const selectedBalance = selectedInvoice ? balanceCents(selectedInvoice) : 0n;
+  const discountCandidates = visibleInvoices.filter((invoice) => invoice.status !== "VOID");
+  const discountInvoice = discountCandidates.find((invoice) => invoice.id === discountInvoiceId) ?? discountCandidates[0];
+  const reversalPayment = data.recentPayments.find((payment) => payment.id === reversalPaymentId) ?? data.recentPayments.find((payment) => payment.status === "RECORDED");
 
   async function post(payload: Mutation): Promise<ActionResult | null> {
     setBusy(true);
@@ -210,6 +220,46 @@ export function FeeManager({ data }: { data: FeeManagementData }) {
     }
   }
 
+  async function applyDiscount(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!discountInvoice || !discountAmount.trim()) {
+      setError("Enter the discount amount before saving.");
+      return;
+    }
+    const result = await post({
+      action: "apply-discount",
+      invoiceId: discountInvoice.id,
+      discountAmount: discountAmount.trim(),
+      discountReason: discountReason.trim(),
+    });
+    if (result) {
+      setDiscountAmount("");
+      setDiscountReason("");
+    }
+  }
+
+  async function reversePayment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!reversalPayment) {
+      setError("Choose a recorded payment to reverse.");
+      return;
+    }
+    if (reversalReason.trim().length < 2) {
+      setError("Enter why this payment is being reversed, such as a duplicate entry or a bounced transfer.");
+      return;
+    }
+    if (!window.confirm(`Reverse receipt ${reversalPayment.receiptNumber}? The amount goes back to the student balance. Cash and mobile-money refunds are handled outside the portal.`)) return;
+    const result = await post({
+      action: "reverse-payment",
+      paymentId: reversalPayment.id,
+      reason: reversalReason.trim(),
+    });
+    if (result) {
+      setReversalPaymentId("");
+      setReversalReason("");
+    }
+  }
+
   function selectInvoiceForPayment(invoice: InvoiceData) {
     if (invoice.status === "PAID" || invoice.status === "VOID") return;
     setSelectedInvoiceId(invoice.id);
@@ -219,20 +269,21 @@ export function FeeManager({ data }: { data: FeeManagementData }) {
   return (
     <div className="space-y-5">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-        <div><p className="eyebrow">Finance workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">School fees</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Set class and term fees, issue student invoices, and record verified payments. No payment provider is connected.</p></div>
+        <div><p className="eyebrow">Finance workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">School fees</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Set class and term fees, issue student invoices, apply discounts or waivers, and record verified payments. Receipts can be reversed when an entry is wrong. No payment provider is connected.</p></div>
         <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Bursar and school leadership only</div>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <Metric icon={Wallet} label="Payments recorded" value={formatGhs(data.collectedTotal)} tone="bg-indigo-50 text-indigo-700" />
         <Metric icon={FileText} label="Outstanding balance" value={formatGhs(data.outstandingTotal)} tone="bg-amber-50 text-amber-700" />
+        <Metric icon={BadgePercent} label="Discounts applied" value={formatGhs(data.discountTotal)} tone="bg-teal-50 text-teal-700" />
         <Metric icon={ReceiptText} label="Open invoices" value={data.openInvoiceCount.toLocaleString("en-GH")} tone="bg-blue-50 text-blue-700" />
         <Metric icon={FileText} label="Fee structures" value={data.feeStructureCount.toLocaleString("en-GH")} tone="bg-teal-50 text-teal-700" />
       </div>
 
       {(error || notice) && <div aria-live="polite" className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-sm ${error ? "border-rose-200 bg-rose-50 text-rose-800" : "border-teal-200 bg-teal-50 text-teal-900"}`}>{error ? <AlertTriangle size={17} className="mt-0.5 shrink-0" /> : <CheckCircle2 size={17} className="mt-0.5 shrink-0" />}<p>{error || notice}</p></div>}
 
-      <div className="flex items-start gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-900"><ShieldCheck size={16} className="mt-0.5 shrink-0" /><p><strong>Financial record controls.</strong> Invoices are created from current active enrollments, optional fee lines are not billed automatically, and payments are allocated to a single invoice. Payment entries are immutable; this workspace does not process or verify money with a bank or mobile-money provider.</p></div>
+      <div className="flex items-start gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-900"><ShieldCheck size={16} className="mt-0.5 shrink-0" /><p><strong>Financial record controls.</strong> Invoices are created from current active enrollments, optional fee lines are not billed automatically, and payments are allocated to a single invoice. Payment amounts are immutable — a wrong entry is reversed, which restores the student balance and keeps the receipt for audit. Discounts reduce the amount due on one invoice and require a reason. This workspace does not process or verify money with a bank or mobile-money provider.</p></div>
 
       <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:px-6"><div><h2 className="text-sm font-bold text-navy-900">Fee structures and invoices</h2><p className="mt-1 max-w-3xl text-[11px] leading-5 text-slate-500">Create one structure per class and term. A structure can be edited until invoices have been generated; invoices retain their own fee-line snapshots.</p></div><span className="flex h-9 w-9 items-center justify-center rounded-xl bg-blue-50 text-blue-700"><FileText size={17} /></span></div>
@@ -309,24 +360,64 @@ export function FeeManager({ data }: { data: FeeManagementData }) {
           <div className="flex flex-col justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:flex-row sm:items-center sm:px-6"><div><h2 className="text-sm font-bold text-navy-900">Invoices</h2><p className="mt-1 text-[11px] text-slate-500">Showing {visibleInvoices.length} of {visibleInvoiceTotal} records · search older invoices by student or number.</p></div>
             <form onSubmit={searchInvoices} className="flex w-full gap-2 sm:max-w-sm"><label htmlFor="invoice-search" className="sr-only">Search invoices by student or invoice number</label><div className="relative min-w-0 flex-1"><Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" /><input id="invoice-search" maxLength={100} value={invoiceQuery} onChange={(event) => setInvoiceQuery(event.target.value)} placeholder="Student or invoice number" className="field-control min-h-10 py-2 pl-9 text-xs" /></div><button type="submit" disabled={busy} className={buttonClassName("secondary", "min-h-10 px-3 text-xs")}>{busy ? <LoaderCircle size={14} className="animate-spin" /> : "Search"}</button>{searchedInvoices && <button type="button" onClick={clearInvoiceSearch} className="inline-flex min-h-10 items-center px-2 text-[10px] font-semibold text-slate-500">Clear</button>}</form>
           </div>
-          <div className="max-h-[560px] space-y-2 overflow-y-auto p-4 sm:p-5">{visibleInvoices.length ? visibleInvoices.map((invoice) => <InvoiceCard key={invoice.id} invoice={invoice} onRecord={() => selectInvoiceForPayment(invoice)} />) : <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center"><FileText className="mx-auto text-slate-300" size={24} /><p className="mt-2 text-xs font-semibold text-slate-700">No invoices found</p><p className="mt-1 text-[10px] text-slate-500">Generate invoices from an active fee structure or adjust your search.</p></div>}</div>
+          <div className="max-h-[560px] space-y-2 overflow-y-auto p-4 sm:p-5">{visibleInvoices.length ? visibleInvoices.map((invoice) => <InvoiceCard key={invoice.id} invoice={invoice} onRecord={() => selectInvoiceForPayment(invoice)} onDiscount={() => { setDiscountInvoiceId(invoice.id); document.getElementById("fee-adjustments")?.scrollIntoView({ behavior: "smooth", block: "center" }); }} />) : <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center"><FileText className="mx-auto text-slate-300" size={24} /><p className="mt-2 text-xs font-semibold text-slate-700">No invoices found</p><p className="mt-1 text-[10px] text-slate-500">Generate invoices from an active fee structure or adjust your search.</p></div>}</div>
+        </div>
+      </section>
+
+      <section id="fee-adjustments" className="grid gap-4 lg:grid-cols-2">
+        <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
+          <div className="border-b border-slate-100 px-4 py-4 sm:px-6"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-bold text-navy-900">Discounts and waivers</h2><p className="mt-1 text-[11px] leading-5 text-slate-500">Reduce the amount due on one invoice — a scholarship, sibling discount, or fee waiver. A reason is required and the change is audited.</p></div><BadgePercent size={17} className="text-teal-600" /></div></div>
+          {discountCandidates.length ? <form onSubmit={applyDiscount} className="space-y-4 p-4 sm:p-6">
+            <Field label="Invoice" htmlFor="discount-invoice">
+              <select id="discount-invoice" className="field-control" required value={discountInvoice?.id ?? ""} disabled={busy} onChange={(event) => { setDiscountInvoiceId(event.target.value); setDiscountAmount(""); }}>
+                {discountCandidates.map((invoice) => <option key={invoice.id} value={invoice.id}>{invoice.studentName} · {invoice.admissionNumber} · {invoice.invoiceNumber} · {invoice.discountAmount === "0.00" ? `billed ${formatGhs(invoice.totalAmount)}` : `discount ${formatGhs(invoice.discountAmount)} of ${formatGhs(invoice.totalAmount)}`}</option>)}
+              </select>
+            </Field>
+            {discountInvoice && <div className="rounded-lg border border-teal-100 bg-teal-50 px-3 py-2.5 text-[10px] leading-5 text-teal-900"><strong>{discountInvoice.invoiceNumber}</strong> · billed {formatGhs(discountInvoice.totalAmount)} · current discount {formatGhs(discountInvoice.discountAmount)} · paid {formatGhs(discountInvoice.amountPaid)} · balance {formatGhs(ghsCentsToDecimal(balanceCents(discountInvoice)))}. A discount cannot drop below the amount already paid.</div>}
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field label="New total discount (GH₵)" htmlFor="discount-amount" hint="Total discount on this invoice, not an extra amount. Enter 0.00 to remove it."><input id="discount-amount" type="text" inputMode="decimal" className="field-control" required maxLength={13} placeholder="0.00" value={discountAmount} disabled={busy || !discountInvoice} onChange={(event) => setDiscountAmount(event.target.value)} /></Field>
+              <Field label="Reason" htmlFor="discount-reason" hint="Shown to finance staff and stored with the invoice."><input id="discount-reason" type="text" className="field-control" maxLength={300} placeholder="e.g. Scholarship round 2" value={discountReason} disabled={busy || !discountInvoice} onChange={(event) => setDiscountReason(event.target.value)} /></Field>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4"><p className="max-w-md text-[10px] leading-5 text-slate-500">{discountInvoice && discountAmount.trim() ? `The student would owe ${formatGhs(ghsCentsToDecimal(parseGhsCents(discountInvoice.totalAmount) - parseGhsCents(discountAmount.trim())))} on this invoice.` : "The server re-checks the discount against payments already recorded."}</p><button type="submit" disabled={busy || !discountInvoice || !discountAmount.trim()} className={buttonClassName("primary", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <BadgePercent size={15} />} Apply discount</button></div>
+          </form> : <div className="p-4 sm:p-6"><div className="rounded-xl bg-slate-50 px-4 py-7 text-center"><BadgePercent className="mx-auto text-slate-300" size={24} /><p className="mt-2 text-xs font-semibold text-slate-700">No invoices to adjust</p><p className="mt-1 text-[10px] text-slate-500">Generate invoices from a fee structure before applying a discount or waiver.</p></div></div>}
+        </div>
+        <div className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
+          <div className="border-b border-slate-100 px-4 py-4 sm:px-6"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-bold text-navy-900">Reverse a payment</h2><p className="mt-1 text-[11px] leading-5 text-slate-500">Use this when a receipt was entered twice, the amount was wrong, or a transfer bounced. The amount returns to the student balance; the receipt stays on file. Currently {data.reversedPaymentCount.toLocaleString("en-GH")} reversed payment{data.reversedPaymentCount === 1 ? "" : "s"} on record.</p></div><Undo2 size={17} className="text-rose-600" /></div></div>
+          {data.recentPayments.some((payment) => payment.status === "RECORDED") ? <form onSubmit={reversePayment} className="space-y-4 p-4 sm:p-6">
+            <Field label="Recorded payment" htmlFor="reversal-payment">
+              <select id="reversal-payment" className="field-control" required value={reversalPayment?.id ?? ""} disabled={busy} onChange={(event) => setReversalPaymentId(event.target.value)}>
+                {data.recentPayments.filter((payment) => payment.status === "RECORDED").map((payment) => <option key={payment.id} value={payment.id}>{payment.receiptNumber} · {payment.studentName} · {formatGhs(payment.amount)} · {formatGhanaDate(payment.paidAt)}</option>)}
+              </select>
+            </Field>
+            {reversalPayment && <div className="rounded-lg border border-rose-100 bg-rose-50 px-3 py-2.5 text-[10px] leading-5 text-rose-900">Reversing removes {formatGhs(reversalPayment.amount)} from {reversalPayment.invoiceNumber ? `invoice ${reversalPayment.invoiceNumber}` : "the student’s payments"} and marks receipt {reversalPayment.receiptNumber} as reversed. Refund the payer separately.</div>}
+            <Field label="Why is this payment being reversed?" htmlFor="reversal-reason" hint="Required, up to 300 characters."><input id="reversal-reason" type="text" className="field-control" required minLength={2} maxLength={300} placeholder="e.g. Receipt entered twice for the same transfer" value={reversalReason} disabled={busy} onChange={(event) => setReversalReason(event.target.value)} /></Field>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4"><p className="max-w-md text-[10px] leading-5 text-slate-500">Reversals are audited against your account and cannot be undone from this screen; record a new payment instead.</p><button type="submit" disabled={busy || !reversalPayment || reversalReason.trim().length < 2} className={buttonClassName("danger", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <Undo2 size={15} />} Reverse payment</button></div>
+          </form> : <div className="p-4 sm:p-6"><div className="rounded-xl bg-slate-50 px-4 py-7 text-center"><Undo2 className="mx-auto text-slate-300" size={24} /><p className="mt-2 text-xs font-semibold text-slate-700">Nothing to reverse</p><p className="mt-1 text-[10px] text-slate-500">Recorded payments appear here for correction. Payments already reversed are kept in the receipt list for audit.</p></div></div>}
         </div>
       </section>
 
       <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
-        <div className="border-b border-slate-100 px-4 py-4 sm:px-6"><h2 className="text-sm font-bold text-navy-900">Recent payments and receipts</h2><p className="mt-1 text-[11px] text-slate-500">Latest 20 payments recorded by this school. Corrections and refunds are not supported in this phase.</p></div>
-        {data.recentPayments.length ? <div className="overflow-x-auto p-4 sm:p-6"><table className="w-full min-w-[680px] text-left text-xs"><thead><tr className="border-b border-slate-100 text-[10px] uppercase tracking-wider text-slate-400"><th className="pb-3 font-semibold">Student</th><th className="pb-3 font-semibold">Receipt / reference</th><th className="pb-3 font-semibold">Method</th><th className="pb-3 font-semibold">Date</th><th className="pb-3 text-right font-semibold">Amount</th></tr></thead><tbody>{data.recentPayments.map((payment) => <tr key={payment.id} className="border-b border-slate-50 last:border-0"><td className="py-3 pr-2"><p className="font-semibold text-slate-800">{payment.studentName}</p><p className="mt-0.5 text-[10px] text-slate-400">{payment.admissionNumber}</p></td><td className="py-3 pr-2"><p className="font-semibold text-slate-600">{payment.receiptNumber}</p>{payment.invoiceNumber && <p className="mt-0.5 text-[10px] text-slate-400">Invoice: {payment.invoiceNumber}</p>}{payment.providerReference && <p className="mt-0.5 max-w-48 truncate text-[10px] text-slate-400">Ref: {payment.providerReference}</p>}</td><td className="py-3 text-slate-500">{payment.method === "MOMO" ? `Mobile money${payment.provider ? ` · ${payment.provider}` : ""}` : payment.method === "BANK_TRANSFER" ? `Bank transfer${payment.provider ? ` · ${payment.provider}` : ""}` : "Cash"}</td><td className="py-3 text-slate-500">{formatGhanaDate(payment.paidAt)}</td><td className="py-3 text-right font-bold text-navy-900">{formatGhs(payment.amount)}</td></tr>)}</tbody></table></div> : <div className="p-4 sm:p-6"><div className="rounded-xl bg-slate-50 px-4 py-7 text-center"><ReceiptText className="mx-auto text-slate-300" size={24} /><p className="mt-2 text-xs font-semibold text-slate-700">No payments recorded yet</p><p className="mt-1 text-[10px] text-slate-500">Receipts appear here after the bursar records a payment against an invoice.</p></div></div>}
+        <div className="border-b border-slate-100 px-4 py-4 sm:px-6"><h2 className="text-sm font-bold text-navy-900">Recent payments and receipts</h2><p className="mt-1 text-[11px] text-slate-500">Latest 20 payments recorded by this school. A wrong entry can be reversed below; the payment row and receipt number stay in the audit trail, and money is refunded to the payer outside the portal.</p></div>
+        {data.recentPayments.length ? <div className="overflow-x-auto p-4 sm:p-6"><table className="w-full min-w-[680px] text-left text-xs"><thead><tr className="border-b border-slate-100 text-[10px] uppercase tracking-wider text-slate-400"><th className="pb-3 font-semibold">Student</th><th className="pb-3 font-semibold">Receipt / reference</th><th className="pb-3 font-semibold">Method</th><th className="pb-3 font-semibold">Date</th><th className="pb-3 font-semibold">Status</th><th className="pb-3 text-right font-semibold">Amount</th></tr></thead><tbody>{data.recentPayments.map((payment) => <tr key={payment.id} className="border-b border-slate-50 last:border-0"><td className="py-3 pr-2"><p className="font-semibold text-slate-800">{payment.studentName}</p><p className="mt-0.5 text-[10px] text-slate-400">{payment.admissionNumber}</p></td><td className="py-3 pr-2"><p className="font-semibold text-slate-600">{payment.receiptNumber}</p>{payment.invoiceNumber && <p className="mt-0.5 text-[10px] text-slate-400">Invoice: {payment.invoiceNumber}</p>}{payment.providerReference && <p className="mt-0.5 max-w-48 truncate text-[10px] text-slate-400">Ref: {payment.providerReference}</p>}</td><td className="py-3 text-slate-500">{payment.method === "MOMO" ? `Mobile money${payment.provider ? ` · ${payment.provider}` : ""}` : payment.method === "BANK_TRANSFER" ? `Bank transfer${payment.provider ? ` · ${payment.provider}` : ""}` : "Cash"}</td><td className="py-3 text-slate-500">{formatGhanaDate(payment.paidAt)}</td><td className="py-3 pr-2">{payment.status === "REVERSED" ? <span className="inline-flex rounded-full bg-rose-50 px-2.5 py-1 text-[9px] font-bold text-rose-700">Reversed</span> : <span className="inline-flex rounded-full bg-teal-50 px-2.5 py-1 text-[9px] font-bold text-teal-700">Recorded</span>}{payment.reversalReason && <p className="mt-0.5 max-w-48 text-[9px] text-slate-400">{payment.reversalReason}</p>}</td><td className="py-3 text-right font-bold text-navy-900">{payment.status === "REVERSED" ? <span className="text-slate-400 line-through">{formatGhs(payment.amount)}</span> : formatGhs(payment.amount)}</td></tr>)}</tbody></table></div> : <div className="p-4 sm:p-6"><div className="rounded-xl bg-slate-50 px-4 py-7 text-center"><ReceiptText className="mx-auto text-slate-300" size={24} /><p className="mt-2 text-xs font-semibold text-slate-700">No payments recorded yet</p><p className="mt-1 text-[10px] text-slate-500">Receipts appear here after the bursar records a payment against an invoice.</p></div></div>}
       </section>
     </div>
   );
 }
 
-function InvoiceCard({ invoice, onRecord }: { invoice: InvoiceData; onRecord: () => void }) {
+function netCents(invoice: InvoiceData) {
+  const net = parseGhsCents(invoice.totalAmount) - parseGhsCents(invoice.discountAmount);
+  return net > 0n ? net : 0n;
+}
+
+function InvoiceCard({ invoice, onRecord, onDiscount }: { invoice: InvoiceData; onRecord: () => void; onDiscount: () => void }) {
   const balance = balanceCents(invoice);
   return <article className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm sm:p-4">
     <div className="flex flex-wrap items-start justify-between gap-3"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="text-xs font-bold text-navy-900">{invoice.invoiceNumber}</h3><InvoiceStatus status={invoice.status} /></div><p className="mt-1 truncate text-[11px] font-semibold text-slate-700">{invoice.studentName} <span className="font-normal text-slate-400">· {invoice.admissionNumber}</span></p><p className="mt-1 text-[10px] text-slate-500">{invoice.className}{invoice.classStream ? ` · ${invoice.classStream}` : ""} · {invoice.termName} {invoice.academicYearName}</p></div>
-      <div className="text-left sm:text-right"><p className="text-xs font-bold text-navy-900">{formatGhs(invoice.totalAmount)}</p><p className="mt-1 text-[10px] text-slate-500">Paid {formatGhs(invoice.amountPaid)} · Balance {formatGhs(ghsCentsToDecimal(balance))}</p>{invoice.dueDate && <p className="mt-1 text-[9px] text-slate-400">Due {formatGhanaDate(invoice.dueDate)}</p>}</div></div>
-    {balance > 0n && invoice.status !== "VOID" && <button type="button" onClick={onRecord} className="mt-3 inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-blue-200 px-2.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-50"><Wallet size={13} /> Record payment</button>}
+      <div className="text-left sm:text-right"><p className="text-xs font-bold text-navy-900">{formatGhs(ghsCentsToDecimal(netCents(invoice)))}</p>{invoice.discountAmount !== "0.00" && <p className="mt-0.5 text-[9px] text-teal-700">Billed {formatGhs(invoice.totalAmount)} less {formatGhs(invoice.discountAmount)} discount</p>}<p className="mt-1 text-[10px] text-slate-500">Paid {formatGhs(invoice.amountPaid)} · Balance {formatGhs(ghsCentsToDecimal(balance))}</p>{invoice.dueDate && <p className="mt-1 text-[9px] text-slate-400">Due {formatGhanaDate(invoice.dueDate)}</p>}{invoice.discountReason && <p className="mt-1 max-w-64 text-[9px] text-slate-400">Reason: {invoice.discountReason}</p>}</div></div>
+    <div className="mt-3 flex flex-wrap gap-2">
+      {balance > 0n && invoice.status !== "VOID" && <button type="button" onClick={onRecord} className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-blue-200 px-2.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-50"><Wallet size={13} /> Record payment</button>}
+      {invoice.status !== "VOID" && <button type="button" onClick={onDiscount} className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-teal-200 px-2.5 text-[10px] font-semibold text-teal-700 hover:bg-teal-50"><BadgePercent size={13} /> {invoice.discountAmount === "0.00" ? "Add discount or waiver" : "Change discount"}</button>}
+    </div>
   </article>;
 }
 

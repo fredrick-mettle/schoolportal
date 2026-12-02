@@ -14,6 +14,7 @@ export async function getFeeManagementData(schoolId: string) {
       feeStructureCount,
       invoiceTotals,
       paymentTotals,
+      reversedPaymentCount,
       totalInvoiceCount,
       openInvoiceCount,
       invoiceRows,
@@ -44,9 +45,10 @@ export async function getFeeManagementData(schoolId: string) {
       tx.feeStructure.count({ where: { schoolId } }),
       tx.studentInvoice.aggregate({
         where: { schoolId, status: { not: "VOID" } },
-        _sum: { totalAmount: true, amountPaid: true },
+        _sum: { totalAmount: true, discountAmount: true, amountPaid: true },
       }),
-      tx.feePayment.aggregate({ where: { schoolId }, _sum: { amount: true } }),
+      tx.feePayment.aggregate({ where: { schoolId, status: "RECORDED" }, _sum: { amount: true } }),
+      tx.feePayment.count({ where: { schoolId, status: "REVERSED" } }),
       tx.studentInvoice.count({ where: { schoolId, status: { not: "VOID" } } }),
       tx.studentInvoice.count({ where: { schoolId, status: { in: ["UNPAID", "PARTIAL"] } } }),
       tx.studentInvoice.findMany({
@@ -70,9 +72,11 @@ export async function getFeeManagementData(schoolId: string) {
       }),
     ]);
 
-    const totalAmountCents = decimalCents(invoiceTotals._sum.totalAmount);
+    const billedCents = decimalCents(invoiceTotals._sum.totalAmount);
+    const discountCents = decimalCents(invoiceTotals._sum.discountAmount);
     const amountPaidCents = decimalCents(invoiceTotals._sum.amountPaid);
-    const outstandingCents = totalAmountCents > amountPaidCents ? totalAmountCents - amountPaidCents : 0n;
+    const netCents = billedCents > discountCents ? billedCents - discountCents : 0n;
+    const outstandingCents = netCents > amountPaidCents ? netCents - amountPaidCents : 0n;
 
     return {
       classes,
@@ -109,7 +113,11 @@ export async function getFeeManagementData(schoolId: string) {
         })),
       })),
       feeStructureCount,
+      billedTotal: ghsCentsToDecimal(billedCents),
+      discountedTotal: ghsCentsToDecimal(netCents),
+      discountTotal: ghsCentsToDecimal(discountCents),
       collectedTotal: ghsCentsToDecimal(decimalCents(paymentTotals._sum.amount)),
+      reversedPaymentCount,
       outstandingTotal: ghsCentsToDecimal(outstandingCents),
       totalInvoiceCount,
       openInvoiceCount,
@@ -117,6 +125,8 @@ export async function getFeeManagementData(schoolId: string) {
         id: invoice.id,
         invoiceNumber: invoice.invoiceNumber,
         totalAmount: invoice.totalAmount.toString(),
+        discountAmount: invoice.discountAmount.toString(),
+        discountReason: invoice.discountReason,
         amountPaid: invoice.amountPaid.toString(),
         status: invoice.status,
         dueDate: invoice.dueDate?.toISOString().slice(0, 10) ?? null,
@@ -132,6 +142,10 @@ export async function getFeeManagementData(schoolId: string) {
         id: payment.id,
         receiptNumber: payment.receiptNumber,
         amount: payment.amount.toString(),
+        status: payment.status,
+        reversedAt: payment.reversedAt?.toISOString() ?? null,
+        reversalReason: payment.reversalReason,
+        invoiceId: payment.allocations[0]?.invoiceId ?? null,
         method: payment.method,
         provider: payment.provider,
         providerReference: payment.providerReference,
