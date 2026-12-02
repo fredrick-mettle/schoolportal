@@ -66,7 +66,9 @@ The school overview's attendance totals and seven-day chart update from saved at
 
 A per-assessment percentage is calculated as `score ÷ maximum × 100`, rounded half-up to the nearest 0.01 percentage point. A mark correction updates its derived grade. The first scale may be configured after marks exist and then applies to those marks. Once any grade scale exists and at least one mark has been saved in that academic year, the scale becomes read-only for that year.
 
-The **Term result preview** for the selected class/subject gives each eligible assessment equal weight after converting its mark to a percentage. A student is eligible for an assessment only when currently enrolled in that class on its date. If any eligible assessment mark is missing, the preview shows **Incomplete**—it does not assume zero. Complete averages are rounded half-up to 0.01% and use the configured grade bands when available. The preview recalculates from saved marks but is not stored, finalized, exported, or published. Configurable weights, report cards, parent access, and notifications are not enabled.
+The **Term result preview** for the selected class/subject gives each eligible assessment equal weight after converting its mark to a percentage. A student is eligible for an assessment only when currently enrolled in that class on its date. If any eligible assessment mark is missing, the preview shows **Incomplete**—it does not assume zero. Complete averages are rounded half-up to 0.01% and use the configured grade bands when available. The preview recalculates from saved marks until results are finalized. Configurable weights, report cards, parent access, and notifications are not enabled.
+
+To finalize, choose **Finalize term results** for the selected class and subject in the active term. School Admins, Headteachers, and the assigned teacher may finalize; incomplete students are included with their incomplete status preserved. Finalization saves a frozen snapshot and locks assessments and marks for that class and subject. Only a School Admin or Headteacher can choose **Reopen results**; reopening is audited and allows corrections only while the term and academic year remain active. Reopening does not reactivate a completed term or year. Finalized results are internal staff snapshots and are not published to parents.
 
 ### Dashboard
 
@@ -86,7 +88,7 @@ The dashboard is finance-scoped: it shows recorded school-fee totals, outstandin
 
 ## Teacher
 
-Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and complete equal-weight term average; teachers cannot change the grade scale. Term results are draft previews only—final results, report cards, and parent sharing are not enabled.
+Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and complete equal-weight term average; teachers cannot change the grade scale. Assigned teachers may finalize term results for their class and subject, but only school leadership may reopen finalized results. Report cards and parent sharing are not enabled.
 
 ## Parent / guardian
 

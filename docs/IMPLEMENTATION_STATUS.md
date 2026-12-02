@@ -87,7 +87,7 @@ Historical attendance entry outside the lock window, lock overrides, attendance 
 
 **Not included in this phase**
 
-Per-assessment grade bands and mark-to-grade calculation are added in Phase 8. Phase 9 adds a non-persisted equal-weight term-result preview. Configurable assessment weights, finalized term-result records, teacher comments, headteacher sign-off, assessment moderation, report-card generation, result publication, parent access, and messaging remain unimplemented. No grading scale is assumed; schools define their own grade labels and thresholds.
+Per-assessment grade bands and mark-to-grade calculation are added in Phase 8. Phase 9 adds a non-persisted equal-weight term-result preview. Phase 10 adds persisted finalized snapshots. Configurable assessment weights, teacher comments, headteacher sign-off, assessment moderation, report-card generation, result publication, parent access, and messaging remain unimplemented. No grading scale is assumed; schools define their own grade labels and thresholds.
 
 Raw assessment export boundaries and the CSV contents are documented under Phase 7.
 
@@ -114,7 +114,7 @@ Cross-assessment/term-wide exports, aggregate grades/averages, report cards, or 
 
 **Not included in this phase**
 
-Term-result preview behavior is added in Phase 9. Configurable assessment weighting, result persistence/finalization, teacher comments, moderation, headteacher sign-off, report cards, result publication, parent access, and messaging are not implemented. The CSV export remains a raw-mark export, not a grade/results export.
+Term-result preview behavior is added in Phase 9 and finalization in Phase 10. Configurable assessment weighting, teacher comments, moderation, headteacher sign-off, report cards, result publication, parent access, and messaging are not implemented. The CSV export remains a raw-mark export, not a grade/results export.
 
 ## Phase 9 — Equal-weight term-result preview
 
@@ -128,16 +128,29 @@ Term-result preview behavior is added in Phase 9. Configurable assessment weight
 
 **Not included in this phase**
 
-Configurable assessment weights/categories, persisted or finalized term results, marks for excused/absent students, class rankings, report cards, review/sign-off, parent access, result publication, and notifications are not implemented.
+Configurable assessment weights/categories, marks for excused/absent students, class rankings, report cards, review/sign-off, parent access, result publication, and notifications are not implemented.
 
-## Verification performed for the current Phase 9 tree
+## Phase 10 — Finalized term-result snapshots
 
-- `npm run test` — passed: 8 test files, 60 tests. The PGlite integration suite applies all migrations and covers tenant reads/writes, student, fee-structure, attendance, assessment-score and grade-band isolation, financial amount/status constraints, assessment maximum-score enforcement, grade-band threshold uniqueness/ranges, date-based term-result eligibility, authentication lookup scoping, password-change flag persistence, platform context, active-year/term constraints, and the one-primary-guardian constraint. Unit tests cover attendance date-lock rules, exact money arithmetic, assessment mark parsing, school-configured assessment and equal-weight term-grade arithmetic including incomplete marks and rounding, and spreadsheet-safe CSV output.
+**Built**
+
+- School Admins, Headteachers, and the assigned teacher can finalize one class and subject in the active term. Finalization persists a frozen snapshot using the same equal-weight calculation and date-based eligibility as the preview, including incomplete students with their incomplete status preserved.
+- A finalized snapshot blocks new assessments and score changes for that class, subject, and term at both the API and database-trigger levels. Only a School Admin or Headteacher can reopen it; teachers cannot reopen. Finalization and reopening are audited in `SchoolAuditLog` without storing marks in the audit details.
+- Reopening removes the finalization freeze but does not reactivate a completed term or academic year. Score corrections still require the term and academic year to be active, preserving the existing active-term/year rule. Re-finalizing after a reopen replaces the snapshot entries in the same transaction.
+- The Phase 10 migration creates tenant-protected `TermResultFinalization` and `TermResultFinalizationEntry` tables with same-school foreign keys, RLS, uniqueness per class/subject/term, and checks that complete entries have an average while incomplete entries have no average or grade.
+
+**Not included in this phase**
+
+Configurable assessment weights/categories, teacher comments, moderation, headteacher sign-off, report cards, result publication, parent access, notifications, and historical-term result browsing are not implemented. Finalized results are internal staff snapshots only.
+
+## Verification performed for the current Phase 10 tree
+
+- `npm run test` — passed: 8 test files, 61 tests. The PGlite integration suite applies all migrations and covers tenant reads/writes, student, fee-structure, attendance, assessment-score and grade-band isolation, finalized term-result snapshot isolation and score-change blocking, financial amount/status constraints, assessment maximum-score enforcement, grade-band threshold uniqueness/ranges, date-based term-result eligibility, authentication lookup scoping, password-change flag persistence, platform context, active-year/term constraints, and the one-primary-guardian constraint. Unit tests cover attendance date-lock rules, exact money arithmetic, assessment mark parsing, school-configured assessment and equal-weight term-grade arithmetic including incomplete marks and rounding, and spreadsheet-safe CSV output.
 - `npm run lint` — passed.
 - `git diff --check` — passed.
 - `npm run typecheck` — blocked by the absent generated Prisma Client, which causes downstream missing-client/type errors. `npm run db:generate` and `npm run build` — both stopped before Next.js compilation because Prisma could not download its schema engine from `binaries.prisma.sh` in this environment. The Phase 1–8 baseline had previously passed these checks before the Phase 9 changes.
-- Phase 9 adds no database migration. A real PostgreSQL instance is not configured in this workspace; PGlite verifies migration/RLS behavior in an embedded PostgreSQL-compatible test environment but does not replace deployment-provider testing.
+- Phase 10 adds the `20261201040000_phase10_term_result_finalization` migration. A real PostgreSQL instance is not configured in this workspace; PGlite verifies migration/RLS behavior in an embedded PostgreSQL-compatible test environment but does not replace deployment-provider testing.
 
 ## Not yet implemented
 
-Guardian editing/import, attendance reports/exports and alerts, configurable assessment weighting and finalized term results, teacher comments, moderation and headteacher sign-off, report cards and result publication, announcements and outbound messaging, parent OTP portal, online payment integrations, payment corrections/refunds/reversals, discounts/scholarships, finance exports, subscriptions, Super Admin billing, private student file uploads, production backup automation, and full deployment hardening remain future phases. Buttons and navigation do not claim these workflows are live.
+Guardian editing/import, attendance reports/exports and alerts, configurable assessment weighting, teacher comments, moderation and headteacher sign-off, report cards and result publication, announcements and outbound messaging, parent OTP portal, online payment integrations, payment corrections/refunds/reversals, discounts/scholarships, finance exports, subscriptions, Super Admin billing, private student file uploads, production backup automation, and full deployment hardening remain future phases. Buttons and navigation do not claim these workflows are live.

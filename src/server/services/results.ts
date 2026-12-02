@@ -1,6 +1,6 @@
 import type { SchoolRole } from "@/lib/roles";
 import { accraDateKey } from "@/lib/format";
-import { calculateEqualWeightTermResult } from "@/lib/grading";
+import { calculateEqualWeightTermResult, formatGradePercent } from "@/lib/grading";
 import { withTenantContext } from "@/lib/tenancy/context";
 
 type ActiveYearRow = {
@@ -62,6 +62,29 @@ type TermResultRow = {
   missingCount: number;
   averageBasisPoints: number | null;
   averagePercentage: string | null;
+  gradeLabel: string | null;
+  status: "COMPLETE" | "INCOMPLETE";
+};
+
+type FinalizationRow = {
+  id: string;
+  status: "FINALIZED" | "REOPENED";
+  assessmentCount: number;
+  studentCount: number;
+  completeCount: number;
+  incompleteCount: number;
+  finalizedAt: string;
+  reopenedAt: string | null;
+};
+
+type FinalizationEntryRow = {
+  studentId: string;
+  fullName: string;
+  admissionNumber: string;
+  assessmentCount: number;
+  completedCount: number;
+  missingCount: number;
+  averageBasisPoints: number | null;
   gradeLabel: string | null;
   status: "COMPLETE" | "INCOMPLETE";
 };
@@ -230,9 +253,53 @@ export async function getResultsWorkspace({
       }
     }
 
+    let finalization: FinalizationRow | null = null;
+    if (activeTerm && selectedCourse) {
+      const finalizationRows = await tx.$queryRaw<FinalizationRow[]>`
+        SELECT
+          "id",
+          "status",
+          "assessmentCount",
+          "studentCount",
+          "completeCount",
+          "incompleteCount",
+          "finalizedAt"::text AS "finalizedAt",
+          "reopenedAt"::text AS "reopenedAt"
+        FROM "TermResultFinalization"
+        WHERE "schoolId" = ${schoolId}::uuid
+          AND "classId" = ${selectedCourse.classId}::uuid
+          AND "subjectId" = ${selectedCourse.subjectId}::uuid
+          AND "termId" = ${activeTerm.id}::uuid
+        LIMIT 1
+      `;
+      finalization = finalizationRows[0] ?? null;
+    }
+    const isFinalized = finalization?.status === "FINALIZED";
+
     let termResults: TermResultRow[] = [];
     let termResultsMessage: string | null = null;
-    if (activeTerm && selectedCourse) {
+    if (activeTerm && selectedCourse && isFinalized && finalization) {
+      const entries = await tx.$queryRaw<FinalizationEntryRow[]>`
+        SELECT
+          "studentId",
+          "fullName",
+          "admissionNumber",
+          "assessmentCount",
+          "completedCount",
+          "missingCount",
+          "averageBasisPoints",
+          "gradeLabel",
+          "status"
+        FROM "TermResultFinalizationEntry"
+        WHERE "schoolId" = ${schoolId}::uuid
+          AND "finalizationId" = ${finalization.id}::uuid
+        ORDER BY "fullName", "admissionNumber"
+      `;
+      termResults = entries.map((entry) => ({
+        ...entry,
+        averagePercentage: entry.averageBasisPoints === null ? null : formatGradePercent(entry.averageBasisPoints),
+      }));
+    } else if (activeTerm && selectedCourse) {
       if (tooManyAssessments) {
         termResultsMessage = "Term results are unavailable because this course has more than 100 assessments in the active term.";
       } else if (!assessments.length) {
@@ -321,6 +388,8 @@ export async function getResultsWorkspace({
       students,
       termResults,
       termResultsMessage,
+      finalization,
+      isFinalized,
       defaultAssessmentDate,
       tooManyStudents,
       workspaceMessage,

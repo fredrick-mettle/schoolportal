@@ -5,7 +5,7 @@ import { z } from "zod";
 import { getAuthContext } from "@/lib/auth/context";
 import { isSameOriginRequest } from "@/lib/auth/origin";
 import { assessmentMarkToDecimal, ASSESSMENT_MARK_PATTERN, parseAssessmentMark } from "@/lib/assessment-marks";
-import { MINIMUM_GRADE_PERCENT_PATTERN, parseMinimumGradePercent } from "@/lib/grading";
+import { calculateEqualWeightTermResult, MINIMUM_GRADE_PERCENT_PATTERN, parseMinimumGradePercent } from "@/lib/grading";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
 
 export const runtime = "nodejs";
@@ -73,7 +73,17 @@ const saveGradeScaleSchema = z.object({
     if (!includesZero) issues.addIssue({ code: "custom", path: ["bands"], message: "Add a 0% minimum band so every score has a grade." });
   }),
 });
-const payloadSchema = z.discriminatedUnion("action", [createAssessmentSchema, saveScoresSchema, saveGradeScaleSchema]);
+const finalizeResultsSchema = z.object({
+  action: z.literal("finalize-results"),
+  classId: uuid,
+  subjectId: uuid,
+});
+const reopenResultsSchema = z.object({
+  action: z.literal("reopen-results"),
+  classId: uuid,
+  subjectId: uuid,
+});
+const payloadSchema = z.discriminatedUnion("action", [createAssessmentSchema, saveScoresSchema, saveGradeScaleSchema, finalizeResultsSchema, reopenResultsSchema]);
 
 class ResultsActionError extends Error {
   status: number;
@@ -93,6 +103,18 @@ type LockedAssessmentRow = {
   maxScore: string;
   academicYearId: string;
   termStatus: string;
+};
+type FinalizationRow = {
+  id: string;
+  status: "FINALIZED" | "REOPENED";
+};
+type GradeBandRow = { label: string; minimumBasisPoints: number };
+type TermScoreRow = {
+  studentId: string;
+  fullName: string;
+  admissionNumber: string;
+  maximum: string;
+  score: string | null;
 };
 
 function isUniqueConflict(error: unknown) {
@@ -150,6 +172,28 @@ async function isAssignedCourse({ tx, schoolId, membershipId, academicYearId, cl
   return rows.length > 0;
 }
 
+async function getFinalization(tx: TransactionClient, schoolId: string, classId: string, subjectId: string, termId: string, forUpdate = false) {
+  const rows = forUpdate
+    ? await tx.$queryRaw<FinalizationRow[]>`
+        SELECT "id", "status"
+        FROM "TermResultFinalization"
+        WHERE "schoolId" = ${schoolId}::uuid
+          AND "classId" = ${classId}::uuid
+          AND "subjectId" = ${subjectId}::uuid
+          AND "termId" = ${termId}::uuid
+        FOR UPDATE
+      `
+    : await tx.$queryRaw<FinalizationRow[]>`
+        SELECT "id", "status"
+        FROM "TermResultFinalization"
+        WHERE "schoolId" = ${schoolId}::uuid
+          AND "classId" = ${classId}::uuid
+          AND "subjectId" = ${subjectId}::uuid
+          AND "termId" = ${termId}::uuid
+      `;
+  return rows[0] ?? null;
+}
+
 async function writeAudit(tx: TransactionClient, schoolId: string, actorUserId: string, action: string, entityType: string, entityId: string, details: Record<string, string | number | boolean>) {
   await tx.schoolAuditLog.create({
     data: { schoolId, actorUserId, action, entityType, entityId, details },
@@ -180,6 +224,169 @@ export async function POST(request: Request) {
     const result = await withTenantContext(context.schoolId, async (tx) => {
       const school = await tx.school.findUnique({ where: { id: context.schoolId }, select: { status: true } });
       if (!school || school.status !== "ACTIVE") throw new ResultsActionError(403, "This school workspace is suspended.");
+
+      if (payload.action === "finalize-results" || payload.action === "reopen-results") {
+        const activeTerm = await getActiveTerm(tx, context.schoolId);
+        if (!activeTerm) throw new ResultsActionError(400, "Create and activate an academic year and term before finalizing results.");
+        const assigned = await isAssignedCourse({
+          tx,
+          schoolId: context.schoolId,
+          membershipId: context.membershipId,
+          academicYearId: activeTerm.academicYearId,
+          classId: payload.classId,
+          subjectId: payload.subjectId,
+          isSchoolLeader,
+        });
+        if (!assigned) throw new ResultsActionError(403, "Choose an active class and subject assigned for the current academic year.");
+
+        if (payload.action === "reopen-results") {
+          if (!isSchoolLeader) throw new ResultsActionError(403, "Only a School Admin or Headteacher can reopen finalized results.");
+          const existing = await getFinalization(tx, context.schoolId, payload.classId, payload.subjectId, activeTerm.id, true);
+          if (!existing) throw new ResultsActionError(404, "No finalized results exist for this class, subject, and term.");
+          if (existing.status !== "FINALIZED") throw new ResultsActionError(409, "These results are already reopened.");
+          await tx.$executeRaw`
+            UPDATE "TermResultFinalization"
+            SET "status" = 'REOPENED', "reopenedByMembershipId" = ${context.membershipId}::uuid, "reopenedAt" = NOW(), "updatedAt" = NOW()
+            WHERE "id" = ${existing.id}::uuid AND "schoolId" = ${context.schoolId}::uuid
+          `;
+          await writeAudit(tx, context.schoolId, context.userId, "TERM_RESULTS_REOPENED", "TermResultFinalization", existing.id, {
+            source: "term_result_finalization",
+            classId: payload.classId,
+            subjectId: payload.subjectId,
+            termId: activeTerm.id,
+          });
+          return { message: "Finalized results reopened. Marks can be corrected while the term and academic year remain active." };
+        }
+
+        const existing = await getFinalization(tx, context.schoolId, payload.classId, payload.subjectId, activeTerm.id, true);
+        if (existing?.status === "FINALIZED") throw new ResultsActionError(409, "These results are already finalized.");
+
+        const assessmentCounts = await tx.$queryRaw<Array<{ assessmentCount: number }>>`
+          SELECT COUNT(*)::int AS "assessmentCount"
+          FROM "Assessment"
+          WHERE "schoolId" = ${context.schoolId}::uuid
+            AND "classId" = ${payload.classId}::uuid
+            AND "subjectId" = ${payload.subjectId}::uuid
+            AND "termId" = ${activeTerm.id}::uuid
+        `;
+        const assessmentCount = assessmentCounts[0]?.assessmentCount ?? 0;
+        if (assessmentCount === 0) throw new ResultsActionError(400, "No assessments have been created for this class and subject in the active term.");
+        if (assessmentCount > 100) throw new ResultsActionError(400, "Term results cannot be finalized because this course has more than 100 assessments in the active term.");
+
+        const gradeBands = await tx.$queryRaw<GradeBandRow[]>`
+          SELECT "label", "minimumBasisPoints"
+          FROM "GradeBand"
+          WHERE "schoolId" = ${context.schoolId}::uuid
+            AND "academicYearId" = ${activeTerm.academicYearId}::uuid
+          ORDER BY "minimumBasisPoints" DESC
+        `;
+        const termScoreRows = await tx.$queryRaw<TermScoreRow[]>`
+          SELECT
+            student."id" AS "studentId",
+            student."fullName",
+            student."admissionNumber",
+            assessment."maxScore"::text AS "maximum",
+            score."score"::text AS "score"
+          FROM "Assessment" AS assessment
+          JOIN "StudentEnrollment" AS enrollment
+            ON enrollment."schoolId" = assessment."schoolId"
+            AND enrollment."classId" = assessment."classId"
+            AND enrollment."academicYearId" = ${activeTerm.academicYearId}::uuid
+            AND enrollment."status" = 'ACTIVE'
+            AND enrollment."isCurrent" = true
+            AND enrollment."startsOn" <= assessment."assessmentDate"
+            AND (enrollment."endsOn" IS NULL OR enrollment."endsOn" >= assessment."assessmentDate")
+          JOIN "Student" AS student
+            ON student."id" = enrollment."studentId" AND student."schoolId" = enrollment."schoolId"
+          LEFT JOIN "AssessmentScore" AS score
+            ON score."schoolId" = assessment."schoolId"
+            AND score."assessmentId" = assessment."id"
+            AND score."studentId" = student."id"
+          WHERE assessment."schoolId" = ${context.schoolId}::uuid
+            AND assessment."classId" = ${payload.classId}::uuid
+            AND assessment."subjectId" = ${payload.subjectId}::uuid
+            AND assessment."termId" = ${activeTerm.id}::uuid
+            AND student."status" = 'ACTIVE'
+          ORDER BY student."fullName", student."admissionNumber", assessment."assessmentDate", assessment."createdAt"
+          LIMIT 50001
+        `;
+        if (termScoreRows.length > 50_000) throw new ResultsActionError(400, "Term results cannot be finalized because this course exceeds the 500-student and 100-assessment calculation limit.");
+        const groupedRows = new Map<string, { fullName: string; admissionNumber: string; marks: Array<{ score: string | null; maximum: string }> }>();
+        for (const row of termScoreRows) {
+          const group = groupedRows.get(row.studentId);
+          if (group) group.marks.push({ score: row.score, maximum: row.maximum });
+          else groupedRows.set(row.studentId, { fullName: row.fullName, admissionNumber: row.admissionNumber, marks: [{ score: row.score, maximum: row.maximum }] });
+        }
+        if (groupedRows.size > 500) throw new ResultsActionError(400, "Term results cannot be finalized because more than 500 students are eligible in this course.");
+        if (!groupedRows.size) throw new ResultsActionError(400, "No active students are enrolled in this course on any assessment date.");
+
+        const entries = [...groupedRows.entries()].map(([studentId, group]) => {
+          const result = calculateEqualWeightTermResult(group.marks, gradeBands);
+          if (!result) throw new ResultsActionError(400, "An eligible term-result row must contain at least one assessment.");
+          return { studentId, fullName: group.fullName, admissionNumber: group.admissionNumber, ...result };
+        });
+        const completeCount = entries.filter((entry) => entry.status === "COMPLETE").length;
+        const incompleteCount = entries.length - completeCount;
+        const finalizationId = existing?.id ?? randomUUID();
+
+        if (existing) {
+          await tx.$executeRaw`
+            DELETE FROM "TermResultFinalizationEntry"
+            WHERE "schoolId" = ${context.schoolId}::uuid AND "finalizationId" = ${finalizationId}::uuid
+          `;
+          await tx.$executeRaw`
+            UPDATE "TermResultFinalization"
+            SET "status" = 'FINALIZED', "assessmentCount" = ${assessmentCount}, "studentCount" = ${entries.length},
+              "completeCount" = ${completeCount}, "incompleteCount" = ${incompleteCount},
+              "finalizedByMembershipId" = ${context.membershipId}::uuid, "finalizedAt" = NOW(),
+              "reopenedByMembershipId" = NULL, "reopenedAt" = NULL, "updatedAt" = NOW()
+            WHERE "id" = ${finalizationId}::uuid AND "schoolId" = ${context.schoolId}::uuid
+          `;
+        } else {
+          await tx.$executeRaw`
+            INSERT INTO "TermResultFinalization" (
+              "id", "schoolId", "classId", "subjectId", "termId", "academicYearId", "status",
+              "assessmentCount", "studentCount", "completeCount", "incompleteCount",
+              "finalizedByMembershipId", "finalizedAt", "createdAt", "updatedAt"
+            ) VALUES (
+              ${finalizationId}::uuid, ${context.schoolId}::uuid, ${payload.classId}::uuid, ${payload.subjectId}::uuid,
+              ${activeTerm.id}::uuid, ${activeTerm.academicYearId}::uuid, 'FINALIZED',
+              ${assessmentCount}, ${entries.length}, ${completeCount}, ${incompleteCount},
+              ${context.membershipId}::uuid, NOW(), NOW(), NOW()
+            )
+          `;
+        }
+        const entryRows = entries.map((entry) => Prisma.sql`(
+          ${randomUUID()}::uuid,
+          ${context.schoolId}::uuid,
+          ${finalizationId}::uuid,
+          ${entry.studentId}::uuid,
+          ${entry.fullName},
+          ${entry.admissionNumber},
+          ${entry.assessmentCount},
+          ${entry.completedCount},
+          ${entry.missingCount},
+          ${entry.averageBasisPoints},
+          ${entry.gradeLabel},
+          ${entry.status}
+        )`);
+        await tx.$executeRaw(Prisma.sql`
+          INSERT INTO "TermResultFinalizationEntry" (
+            "id", "schoolId", "finalizationId", "studentId", "fullName", "admissionNumber",
+            "assessmentCount", "completedCount", "missingCount", "averageBasisPoints", "gradeLabel", "status", "createdAt"
+          ) VALUES ${Prisma.join(entryRows)}
+        `);
+        await writeAudit(tx, context.schoolId, context.userId, "TERM_RESULTS_FINALIZED", "TermResultFinalization", finalizationId, {
+          source: "term_result_finalization",
+          classId: payload.classId,
+          subjectId: payload.subjectId,
+          termId: activeTerm.id,
+          studentCount: entries.length,
+          completeCount,
+          incompleteCount,
+        });
+        return { message: `Term results finalized for ${entries.length} students. Marks are now locked until a school leader reopens them.` };
+      }
 
       if (payload.action === "save-grade-scale") {
         if (!isSchoolLeader) throw new ResultsActionError(403, "Only a School Admin or Headteacher can manage the grade scale.");
@@ -263,6 +470,8 @@ export async function POST(request: Request) {
           isSchoolLeader,
         });
         if (!assigned) throw new ResultsActionError(403, "Choose an active class and subject assigned for the current academic year.");
+        const finalization = await getFinalization(tx, context.schoolId, payload.classId, payload.subjectId, activeTerm.id, true);
+        if (finalization?.status === "FINALIZED") throw new ResultsActionError(409, "Term results are finalized for this class and subject. A school leader must reopen them before assessments can change.");
         const rosterCounts = await tx.$queryRaw<Array<{ studentCount: number }>>`
           SELECT COUNT(*)::int AS "studentCount"
           FROM "StudentEnrollment" AS enrollment
@@ -351,6 +560,8 @@ export async function POST(request: Request) {
         isSchoolLeader,
       });
       if (!assigned) throw new ResultsActionError(403, "You no longer have access to this class and subject assessment.");
+      const finalization = await getFinalization(tx, context.schoolId, assessment.classId, assessment.subjectId, assessment.termId, true);
+      if (finalization?.status === "FINALIZED") throw new ResultsActionError(409, "Term results are finalized for this class and subject. A school leader must reopen them before marks can change.");
 
       const maximumHundredths = parseAssessmentMark(assessment.maxScore);
       const normalizedScores = payload.scores.map((entry) => {
@@ -418,7 +629,9 @@ export async function POST(request: Request) {
     if (isUniqueConflict(error)) {
       const message = payload.action === "save-grade-scale"
         ? "Each grade band must use a unique label and minimum percentage."
-        : "An assessment with this title already exists for this class, subject, and term.";
+        : payload.action === "finalize-results"
+          ? "These results have just been finalized. Refresh to view the frozen snapshot."
+          : "An assessment with this title already exists for this class, subject, and term.";
       return NextResponse.json({ error: message }, { status: 409 });
     }
     console.error("Assessment results request failed.", error instanceof Error ? error.message : "Unknown error");

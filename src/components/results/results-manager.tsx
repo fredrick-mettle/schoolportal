@@ -14,8 +14,10 @@ import {
   FileText,
   GraduationCap,
   LoaderCircle,
+  Lock,
   Plus,
   ShieldCheck,
+  Unlock,
   Trash2,
   UsersRound,
 } from "lucide-react";
@@ -54,8 +56,11 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
 
   const courseValue = data.selectedClassId && data.selectedSubjectId ? `${data.selectedClassId}:${data.selectedSubjectId}` : "";
   const markedStudents = data.students.filter((student) => (scores[student.id] ?? "").trim() !== "");
-  const canCreate = Boolean(data.activeTerm && courseValue && !data.workspaceMessage);
-  const canSaveScores = Boolean(data.activeTerm && data.selectedAssessment && !data.tooManyStudents && data.students.length && !busy);
+  const isFinalized = data.isFinalized;
+  const canCreate = Boolean(data.activeTerm && courseValue && !data.workspaceMessage && !isFinalized);
+  const canSaveScores = Boolean(data.activeTerm && data.selectedAssessment && !data.tooManyStudents && data.students.length && !busy && !isFinalized);
+  const canFinalize = Boolean(data.activeTerm && data.selectedClassId && data.selectedSubjectId && !isFinalized && !data.termResultsMessage && data.termResults.length && !busy);
+  const canReopen = Boolean(data.isSchoolLeader && data.finalization?.status === "FINALIZED" && !busy);
   const canEditGradeScale = Boolean(data.activeYear && data.isSchoolLeader && !data.gradeScaleLocked && !busy);
   const canSaveGradeScale = Boolean(canEditGradeScale && gradeBands.length > 0);
   const selectedMaxScore = data.selectedAssessment?.maxScore ?? "0";
@@ -128,6 +133,20 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
     if (result) router.refresh();
   }
 
+  async function finalizeResults() {
+    if (!data.selectedClassId || !data.selectedSubjectId || !canFinalize) return;
+    if (!window.confirm("Finalize these term results? The snapshot will be frozen and marks will be locked until a School Admin or Headteacher reopens them.")) return;
+    const result = await post({ action: "finalize-results", classId: data.selectedClassId, subjectId: data.selectedSubjectId });
+    if (result) router.refresh();
+  }
+
+  async function reopenResults() {
+    if (!data.selectedClassId || !data.selectedSubjectId || !canReopen) return;
+    if (!window.confirm("Reopen these finalized results? Marks can then be corrected while the term and academic year remain active. This action is audited.")) return;
+    const result = await post({ action: "reopen-results", classId: data.selectedClassId, subjectId: data.selectedSubjectId });
+    if (result) router.refresh();
+  }
+
   function addGradeBand() {
     setGradeBands((current) => [...current, { label: "", minimumPercent: current.length ? "" : "0" }]);
   }
@@ -147,7 +166,7 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
   return (
     <div className="space-y-5">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
-        <div><p className="eyebrow">Academic workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Assessment marks</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Create class and subject assessments, record exact marks, and preview equal-weight term results using your school’s grade bands. Report cards and parent publishing are not enabled.</p></div>
+        <div><p className="eyebrow">Academic workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Assessment marks</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Create class and subject assessments, record exact marks, preview equal-weight term results, and finalize a frozen snapshot for the active term. Report cards and parent publishing are not enabled.</p></div>
         <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Leadership and assigned teachers</div>
       </div>
 
@@ -159,7 +178,7 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
 
       {(error || notice) && <div aria-live="polite" className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-sm ${error ? "border-rose-200 bg-rose-50 text-rose-800" : "border-teal-200 bg-teal-50 text-teal-900"}`}>{error ? <AlertTriangle size={17} className="mt-0.5 shrink-0" /> : <CheckCircle2 size={17} className="mt-0.5 shrink-0" />}<p>{error || notice}</p></div>}
 
-      <div className="flex items-start gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-900"><ShieldCheck size={16} className="mt-0.5 shrink-0" /><p><strong>Mark controls.</strong> Teachers can only enter scores for assigned class and subject pairs in the active academic year. Scores must be from zero to the assessment maximum, with up to two decimal places. Blank students are left unchanged. Saved marks can be corrected while the term is active; they cannot be deleted.</p></div>
+      <div className="flex items-start gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-900"><ShieldCheck size={16} className="mt-0.5 shrink-0" /><p><strong>Mark controls.</strong> Teachers can only enter scores for assigned class and subject pairs in the active academic year. Scores must be from zero to the assessment maximum, with up to two decimal places. Blank students are left unchanged. Saved marks can be corrected while the term is active; they cannot be deleted. Finalized results are frozen until a School Admin or Headteacher reopens them; reopening does not reactivate a completed term or year.</p></div>
 
       {data.activeYear && <section className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -212,10 +231,13 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
       </section>}
 
       {data.courses.length > 0 && <section className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-bold text-navy-900">Term result preview</h2><p className="mt-1 max-w-3xl text-[11px] leading-5 text-slate-500">Each assessment percentage counts equally, regardless of its maximum mark. Only assessments where a student was enrolled on the assessment date are included; any missing eligible score makes that student’s result incomplete.</p></div><span className="rounded-xl bg-teal-50 p-2 text-teal-700"><GraduationCap size={17} /></span></div>
-        <p className="mt-3 rounded-xl border border-blue-100 bg-blue-50 px-3 py-2.5 text-[10px] leading-5 text-blue-900">Draft calculation only—results are recalculated from saved marks and are not saved as final results or published. Complete results use the active academic year’s grade bands when configured. Partial marks are reported as incomplete, with no average or grade.</p>
+        <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-bold text-navy-900">{isFinalized ? "Finalized term results" : "Term result preview"}</h2><p className="mt-1 max-w-3xl text-[11px] leading-5 text-slate-500">Each assessment percentage counts equally, regardless of its maximum mark. Only assessments where a student was enrolled on the assessment date are included; any missing eligible score makes that student’s result incomplete.</p></div><span className={`rounded-xl p-2 ${isFinalized ? "bg-amber-50 text-amber-700" : "bg-teal-50 text-teal-700"}`}>{isFinalized ? <Lock size={17} /> : <GraduationCap size={17} />}</span></div>
+        {isFinalized && data.finalization ? <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[10px] leading-5 text-amber-900"><p><strong>Finalized snapshot.</strong> {data.finalization.studentCount} students · {data.finalization.completeCount} complete · {data.finalization.incompleteCount} incomplete · finalized {formatGhanaDate(data.finalization.finalizedAt)}. Marks and assessments are locked for this class and subject.</p>{canReopen && <button type="button" onClick={reopenResults} disabled={busy} className={buttonClassName("secondary", "min-h-9 px-3 text-[10px] text-amber-900")}><Unlock size={13} /> Reopen results</button>}</div>
+          : data.finalization?.status === "REOPENED" ? <div className="mt-3 rounded-xl border border-blue-200 bg-blue-50 px-3 py-2.5 text-[10px] leading-5 text-blue-900"><strong>Reopened.</strong> These results were reopened by school leadership. The live preview below recalculates from current marks; finalize again to freeze a new snapshot.</div>
+            : <p className="mt-3 rounded-xl border border-blue-100 bg-blue-50 px-3 py-2.5 text-[10px] leading-5 text-blue-900">Draft calculation—results are recalculated from saved marks until finalized. Complete results use the active academic year’s grade bands when configured. Partial marks are reported as incomplete, with no average or grade.</p>}
         {data.termResultsMessage ? <div className="mt-4 rounded-xl border border-dashed border-slate-200 bg-slate-50 px-4 py-5 text-center"><p className="text-xs font-semibold text-slate-700">Term results unavailable</p><p className="mt-1 text-[11px] leading-5 text-slate-500">{data.termResultsMessage}</p></div>
           : <div className="mt-4 overflow-x-auto"><table className="w-full min-w-[640px] text-left text-xs"><thead><tr className="border-b border-slate-100 text-[10px] uppercase tracking-wider text-slate-400"><th className="pb-3 font-semibold">Student</th><th className="pb-3 font-semibold">Assessment marks</th><th className="pb-3 font-semibold">Term average</th><th className="pb-3 font-semibold">Grade</th></tr></thead><tbody>{data.termResults.map((student) => <tr key={student.studentId} className="border-b border-slate-50 last:border-0"><td className="py-3 pr-4"><p className="font-semibold text-slate-800">{student.fullName}</p><p className="mt-0.5 text-[10px] text-slate-400">{student.admissionNumber}</p></td><td className="py-3 pr-4"><span className={`rounded-full px-2 py-1 text-[10px] font-semibold ${student.status === "COMPLETE" ? "bg-teal-50 text-teal-700" : "bg-amber-50 text-amber-800"}`}>{student.completedCount} of {student.assessmentCount} recorded</span></td><td className="py-3 pr-4 font-bold text-navy-900">{student.averagePercentage ? `${student.averagePercentage}%` : <span className="font-semibold text-amber-700">Incomplete</span>}</td><td className="py-3 font-semibold text-slate-700">{student.gradeLabel ?? (student.status === "COMPLETE" ? <span className="font-normal text-slate-400">Scale not configured</span> : "—")}</td></tr>)}</tbody></table></div>}
+        {!isFinalized && <div className="mt-4 flex flex-col justify-between gap-3 border-t border-slate-100 pt-4 sm:flex-row sm:items-center"><p className="max-w-2xl text-[10px] leading-5 text-slate-500">Finalizing saves a frozen snapshot for this class and subject in the active term, including incomplete students. School Admins, Headteachers, and the assigned teacher may finalize. Only a School Admin or Headteacher may reopen.</p><button type="button" onClick={finalizeResults} disabled={!canFinalize} className={buttonClassName("primary", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <Lock size={15} />} Finalize term results</button></div>}
       </section>}
 
       {data.courses.length > 0 && !data.selectedAssessment && <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
@@ -225,7 +247,7 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
           <Field label="Maximum score" htmlFor="assessment-max-score" hint="Enter a value from 0.01 to 1,000, up to two decimal places."><input id="assessment-max-score" type="number" inputMode="decimal" min="0.01" max="1000" step="0.01" className="field-control" required value={maxScore} disabled={!canCreate || busy} onChange={(event) => setMaxScore(event.target.value)} /></Field>
           <Field label="Assessment date" htmlFor="assessment-date" hint="The date must fall within the active term."><input id="assessment-date" type="date" min={data.activeTerm?.startsOn} max={data.activeTerm?.endsOn} className="field-control" required value={assessmentDate} disabled={!canCreate || busy} onChange={(event) => setAssessmentDate(event.target.value)} /></Field>
           <div className="flex items-end justify-end"><button type="submit" disabled={!canCreate || busy || !title.trim() || !maxScore} className={buttonClassName("primary", "min-h-10 w-full px-4 text-xs sm:w-auto")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <FileText size={15} />} Create assessment</button></div>
-          <p className="sm:col-span-2 text-[10px] leading-5 text-slate-400">Assessment titles must be unique within a class, subject, and term. Saved marks feed an automatically recalculated equal-weight term preview; final results are not stored or published.</p>
+          <p className="sm:col-span-2 text-[10px] leading-5 text-slate-400">Assessment titles must be unique within a class, subject, and term. Saved marks feed an automatically recalculated equal-weight term preview until the results are finalized.</p>
         </form>
       </section>}
 
@@ -239,7 +261,7 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
                 <div className="flex min-w-0 items-center gap-3"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-[10px] font-bold text-blue-700">{String(index + 1).padStart(2, "0")}</span><div className="min-w-0"><p className="truncate text-xs font-semibold text-slate-800">{student.fullName}</p><p className="mt-0.5 text-[10px] text-slate-400">{student.admissionNumber}</p></div></div>
                 <div><Field label={`Score out of ${selectedMaxScore}`} htmlFor={`score-${student.id}`} hint={student.score ? "Saved marks cannot be cleared; blank leaves this score unchanged." : "Blank means no score has been entered yet."}><input id={`score-${student.id}`} type="number" inputMode="decimal" min="0" max={selectedMaxScore} step="0.01" className="field-control min-h-9 py-2 text-xs" value={scores[student.id] ?? ""} disabled={busy || !canSaveScores} onChange={(event) => updateScore(student.id, event.target.value)} placeholder="Not entered" /></Field><GradePreview score={scores[student.id] ?? ""} maximum={selectedMaxScore} bands={data.gradeBands} /></div>
               </article>)}
-              <div className="flex flex-col justify-between gap-3 border-t border-slate-100 bg-slate-50/70 px-4 py-4 sm:flex-row sm:items-center sm:px-6"><p className="max-w-2xl text-[10px] leading-5 text-slate-500">Marks and derived assessment grades are visible only to authorized school staff. A correction updates the mark and derived grade. The term preview is draft-only; no final report or parent publication is generated.</p><button type="submit" disabled={!canSaveScores || markedStudents.length === 0} className={buttonClassName("primary", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <ClipboardCheck size={15} />} Save {markedStudents.length || "student"} mark{markedStudents.length === 1 ? "" : "s"}</button></div>
+              <div className="flex flex-col justify-between gap-3 border-t border-slate-100 bg-slate-50/70 px-4 py-4 sm:flex-row sm:items-center sm:px-6"><p className="max-w-2xl text-[10px] leading-5 text-slate-500">Marks and derived assessment grades are visible only to authorized school staff. A correction updates the mark and derived grade. When term results are finalized, this form is locked until a School Admin or Headteacher reopens them.</p><button type="submit" disabled={!canSaveScores || markedStudents.length === 0} className={buttonClassName("primary", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <ClipboardCheck size={15} />} Save {markedStudents.length || "student"} mark{markedStudents.length === 1 ? "" : "s"}</button></div>
             </form>}
       </section>}
     </div>
