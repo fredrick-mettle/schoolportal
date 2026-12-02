@@ -301,7 +301,11 @@ export async function applyDemoSeed(options: ApplyOptions): Promise<SeedCensus> 
       // table. Accounts are then removed by id block, which leaves any real user
       // (a Super Admin, for instance) untouched.
       await client.query(`TRUNCATE "School" CASCADE`);
-      await client.query(`DELETE FROM "User" WHERE "id"::text LIKE '5eed0000-%'`);
+      // The whole reserved family, not just `5eed0000`: the generator gives the
+      // register its own range (`5eed0700`) so a row_number-derived id can never
+      // collide with a hand-written one, and a new range must not be able to leave
+      // an account behind.
+      await client.query(`DELETE FROM "User" WHERE "id"::text LIKE '5eed%'`);
     }
     const seed = buildDemoSeed({ passwordHash });
     const body = seedTransactionBody(seed.sql);

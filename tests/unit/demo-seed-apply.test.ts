@@ -128,7 +128,7 @@ describe("demo seed apply", () => {
     expect(statements.some((line) => line === "COMMIT")).toBe(false);
     // The digest came from the rows being replaced, and the demo accounts were
     // removed by id block — never a blanket truncate of every user.
-    expect(statements.some((line) => line.startsWith('DELETE FROM "User"'))).toBe(true);
+    expect(statements).toContain(`DELETE FROM "User" WHERE "id"::text LIKE '5eed%'`);
     expect(statements.some((line) => line.startsWith('TRUNCATE "School" CASCADE'))).toBe(true);
 
     statements.length = 0;
