@@ -11,3 +11,6 @@ test-results/
 *.tsbuildinfo
 prisma/generated/
 src/generated/prisma/
+
+# Local, DB-free UI preview harness (see .preview/README.md)
+.preview/

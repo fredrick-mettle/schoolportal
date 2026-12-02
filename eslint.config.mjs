@@ -5,5 +5,5 @@ import nextTypescript from "eslint-config-next/typescript";
 export default defineConfig([
   ...nextVitals,
   ...nextTypescript,
-  globalIgnores([".next/**", "src/generated/prisma/**", "coverage/**"]),
+  globalIgnores([".next/**", ".preview/**", "src/generated/prisma/**", "coverage/**"]),
 ]);
