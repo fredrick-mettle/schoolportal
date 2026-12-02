@@ -78,6 +78,16 @@ enum FeePaymentMethod {
   BANK_TRANSFER
 }
 
+enum TermResultFinalizationStatus {
+  FINALIZED
+  REOPENED
+}
+
+enum TermResultStatus {
+  COMPLETE
+  INCOMPLETE
+}
+
 enum InvoiceStatus {
   UNPAID
   PARTIAL
@@ -135,6 +145,8 @@ model School {
   attendanceRecords AttendanceRecord[]
   assessments Assessment[]
   assessmentScores AssessmentScore[]
+  termResultFinalizations TermResultFinalization[]
+  termResultFinalizationEntries TermResultFinalizationEntry[]
   feeStructures FeeStructure[]
   feeStructureItems FeeStructureItem[]
   studentInvoices StudentInvoice[]
@@ -181,6 +193,8 @@ model SchoolMembership {
   recordedPayments FeePayment[]       @relation("PaymentRecorder")
   createdAssessments Assessment[]     @relation("AssessmentCreator")
   recordedAssessmentScores AssessmentScore[] @relation("AssessmentRecorder")
+  finalizedTermResults TermResultFinalization[] @relation("TermResultFinalizer")
+  reopenedTermResults TermResultFinalization[] @relation("TermResultReopener")
 
   @@unique([schoolId, userId])
   @@unique([id, schoolId])
@@ -225,6 +239,7 @@ model AcademicYear {
   enrollments StudentEnrollment[]
   classSubjectAssignments ClassSubjectAssignment[]
   gradeBands GradeBand[]
+  termResultFinalizations TermResultFinalization[]
 
   @@unique([schoolId, name])
   @@unique([id, schoolId])
@@ -263,6 +278,7 @@ model Term {
   feeStructures FeeStructure[]
   studentInvoices StudentInvoice[]
   assessments Assessment[]
+  termResultFinalizations TermResultFinalization[]
 
   @@unique([schoolId, academicYearId, termNumber])
   @@unique([id, schoolId])
@@ -283,6 +299,7 @@ model SchoolClass {
   assignments ClassSubjectAssignment[]
   attendanceRecords AttendanceRecord[]
   assessments Assessment[]
+  termResultFinalizations TermResultFinalization[]
   feeStructures FeeStructure[]
   invoices    StudentInvoice[]
 
@@ -301,6 +318,7 @@ model Subject {
   school    School                 @relation(fields: [schoolId], references: [id], onDelete: Cascade)
   assignments ClassSubjectAssignment[]
   assessments Assessment[]
+  termResultFinalizations TermResultFinalization[]
 
   @@unique([schoolId, name])
   @@unique([id, schoolId])
@@ -355,6 +373,7 @@ model Student {
   guardians       StudentGuardian[]
   attendance      AttendanceRecord[]
   assessmentScores AssessmentScore[]
+  termResultFinalizationEntries TermResultFinalizationEntry[]
   invoices        StudentInvoice[]
   payments        FeePayment[]
 
@@ -481,6 +500,61 @@ model AssessmentScore {
   @@unique([schoolId, assessmentId, studentId])
   @@unique([id, schoolId])
   @@index([schoolId, studentId, assessmentId])
+}
+
+model TermResultFinalization {
+  id                     String                         @id @default(uuid()) @db.Uuid
+  schoolId               String                         @db.Uuid
+  classId                String                         @db.Uuid
+  subjectId              String                         @db.Uuid
+  termId                 String                         @db.Uuid
+  academicYearId         String                         @db.Uuid
+  status                 TermResultFinalizationStatus   @default(FINALIZED)
+  assessmentCount        Int
+  studentCount           Int
+  completeCount          Int
+  incompleteCount        Int
+  finalizedByMembershipId String                        @db.Uuid
+  finalizedAt            DateTime                       @default(now())
+  reopenedByMembershipId String?                        @db.Uuid
+  reopenedAt             DateTime?
+  createdAt              DateTime                       @default(now())
+  updatedAt              DateTime                       @updatedAt
+  school                 School                         @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  schoolClass            SchoolClass                    @relation(fields: [classId, schoolId], references: [id, schoolId], onDelete: Restrict)
+  subject                Subject                        @relation(fields: [subjectId, schoolId], references: [id, schoolId], onDelete: Restrict)
+  term                   Term                           @relation(fields: [termId, schoolId], references: [id, schoolId], onDelete: Restrict)
+  academicYear           AcademicYear                   @relation(fields: [academicYearId, schoolId], references: [id, schoolId], onDelete: Restrict)
+  finalizedBy            SchoolMembership               @relation("TermResultFinalizer", fields: [finalizedByMembershipId, schoolId], references: [id, schoolId], onDelete: Restrict)
+  reopenedBy             SchoolMembership?              @relation("TermResultReopener", fields: [reopenedByMembershipId, schoolId], references: [id, schoolId], onDelete: Restrict)
+  entries                TermResultFinalizationEntry[]
+
+  @@unique([schoolId, classId, subjectId, termId])
+  @@unique([id, schoolId])
+  @@index([schoolId, termId, classId, subjectId])
+}
+
+model TermResultFinalizationEntry {
+  id                  String                  @id @default(uuid()) @db.Uuid
+  schoolId            String                  @db.Uuid
+  finalizationId      String                  @db.Uuid
+  studentId           String                  @db.Uuid
+  fullName            String
+  admissionNumber     String
+  assessmentCount     Int
+  completedCount      Int
+  missingCount        Int
+  averageBasisPoints  Int?
+  gradeLabel          String?
+  status              TermResultStatus
+  createdAt           DateTime                @default(now())
+  school              School                  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  finalization        TermResultFinalization  @relation(fields: [finalizationId, schoolId], references: [id, schoolId], onDelete: Cascade)
+  student             Student                 @relation(fields: [studentId, schoolId], references: [id, schoolId], onDelete: Restrict)
+
+  @@unique([schoolId, finalizationId, studentId])
+  @@unique([id, schoolId])
+  @@index([schoolId, finalizationId, status])
 }
 
 model FeeStructure {

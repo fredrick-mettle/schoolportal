@@ -320,6 +320,63 @@ describe("PostgreSQL tenant isolation policies", () => {
     }
   });
 
+  it("isolates finalized term-result snapshots and blocks score changes while finalized", async () => {
+    const db = await createMigratedDatabase();
+    try {
+      await db.exec(`
+        INSERT INTO "AcademicYear" ("id", "schoolId", "name", "startsOn", "endsOn", "status", "createdAt") VALUES
+          ('a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1', '${schoolOne}', '2026/2027', '2026-09-01', '2027-07-31', 'ACTIVE', now()),
+          ('b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1', '${schoolTwo}', '2026/2027', '2026-09-01', '2027-07-31', 'ACTIVE', now());
+        INSERT INTO "Term" ("id", "schoolId", "academicYearId", "termNumber", "name", "startsOn", "endsOn", "status", "createdAt") VALUES
+          ('a2a2a2a2-a2a2-4a2a-8a2a-a2a2a2a2a2a2', '${schoolOne}', 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1', 1, 'Term 1', '2026-09-01', '2026-12-18', 'ACTIVE', now()),
+          ('b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2', '${schoolTwo}', 'b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1', 1, 'Term 1', '2026-09-01', '2026-12-18', 'ACTIVE', now());
+        INSERT INTO "Subject" ("id", "schoolId", "name", "isActive", "createdAt") VALUES
+          ('a3a3a3a3-a3a3-4a3a-8a3a-a3a3a3a3a3a3', '${schoolOne}', 'Mathematics', true, now()),
+          ('b3b3b3b3-b3b3-4b3b-8b3b-b3b3b3b3b3b3', '${schoolTwo}', 'Mathematics', true, now());
+        INSERT INTO "Student" ("id", "schoolId", "admissionNumber", "fullName", "createdAt", "updatedAt") VALUES
+          ('a4a4a4a4-a4a4-4a4a-8a4a-a4a4a4a4a4a4', '${schoolOne}', 'FIN-001', 'Finalized Learner', now(), now()),
+          ('b4b4b4b4-b4b4-4b4b-8b4b-b4b4b4b4b4b4', '${schoolTwo}', 'FIN-002', 'Other Tenant Learner', now(), now());
+        INSERT INTO "Assessment" ("id", "schoolId", "classId", "subjectId", "termId", "title", "assessmentDate", "maxScore", "createdByMembershipId", "createdAt", "updatedAt") VALUES
+          ('a5a5a5a5-a5a5-4a5a-8a5a-a5a5a5a5a5a5', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', 'a3a3a3a3-a3a3-4a3a-8a3a-a3a3a3a3a3a3', 'a2a2a2a2-a2a2-4a2a-8a2a-a2a2a2a2a2a2', 'Quiz 1', '2026-12-01', '20.00', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now()),
+          ('b5b5b5b5-b5b5-4b5b-8b5b-b5b5b5b5b5b5', '${schoolTwo}', 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2', 'b3b3b3b3-b3b3-4b3b-8b3b-b3b3b3b3b3b3', 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2', 'Quiz 1', '2026-12-01', '20.00', 'ffffffff-ffff-4fff-8fff-fffffffffff2', now(), now());
+        INSERT INTO "AssessmentScore" ("id", "schoolId", "assessmentId", "studentId", "score", "recordedByMembershipId", "createdAt", "updatedAt") VALUES
+          ('a6a6a6a6-a6a6-4a6a-8a6a-a6a6a6a6a6a6', '${schoolOne}', 'a5a5a5a5-a5a5-4a5a-8a5a-a5a5a5a5a5a5', 'a4a4a4a4-a4a4-4a4a-8a4a-a4a4a4a4a4a4', '15.00', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now()),
+          ('b6b6b6b6-b6b6-4b6b-8b6b-b6b6b6b6b6b6', '${schoolTwo}', 'b5b5b5b5-b5b5-4b5b-8b5b-b5b5b5b5b5b5', 'b4b4b4b4-b4b4-4b4b-8b4b-b4b4b4b4b4b4', '18.00', 'ffffffff-ffff-4fff-8fff-fffffffffff2', now(), now());
+        INSERT INTO "TermResultFinalization" ("id", "schoolId", "classId", "subjectId", "termId", "academicYearId", "status", "assessmentCount", "studentCount", "completeCount", "incompleteCount", "finalizedByMembershipId", "finalizedAt", "createdAt", "updatedAt") VALUES
+          ('a7a7a7a7-a7a7-4a7a-8a7a-a7a7a7a7a7a7', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', 'a3a3a3a3-a3a3-4a3a-8a3a-a3a3a3a3a3a3', 'a2a2a2a2-a2a2-4a2a-8a2a-a2a2a2a2a2a2', 'a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1', 'FINALIZED', 1, 1, 1, 0, 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now(), now()),
+          ('b7b7b7b7-b7b7-4b7b-8b7b-b7b7b7b7b7b7', '${schoolTwo}', 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2', 'b3b3b3b3-b3b3-4b3b-8b3b-b3b3b3b3b3b3', 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2', 'b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1', 'FINALIZED', 1, 1, 0, 1, 'ffffffff-ffff-4fff-8fff-fffffffffff2', now(), now(), now());
+        INSERT INTO "TermResultFinalizationEntry" ("id", "schoolId", "finalizationId", "studentId", "fullName", "admissionNumber", "assessmentCount", "completedCount", "missingCount", "averageBasisPoints", "gradeLabel", "status", "createdAt") VALUES
+          ('a8a8a8a8-a8a8-4a8a-8a8a-a8a8a8a8a8a8', '${schoolOne}', 'a7a7a7a7-a7a7-4a7a-8a7a-a7a7a7a7a7a7', 'a4a4a4a4-a4a4-4a4a-8a4a-a4a4a4a4a4a4', 'Finalized Learner', 'FIN-001', 1, 1, 0, 7500, NULL, 'COMPLETE', now()),
+          ('b8b8b8b8-b8b8-4b8b-8b8b-b8b8b8b8b8b8', '${schoolTwo}', 'b7b7b7b7-b7b7-4b7b-8b7b-b7b7b7b7b7b7', 'b4b4b4b4-b4b4-4b4b-8b4b-b4b4b4b4b4b4', 'Other Tenant Learner', 'FIN-002', 1, 0, 1, NULL, NULL, 'INCOMPLETE', now());
+      `);
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      const visibleEntries = await db.query<{ schoolId: string }>(`SELECT "schoolId" FROM "TermResultFinalizationEntry"`);
+      expect(visibleEntries.rows).toEqual([{ schoolId: schoolOne }]);
+      await db.exec("ROLLBACK; RESET ROLE;");
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(db.exec(`
+        INSERT INTO "AssessmentScore" ("id", "schoolId", "assessmentId", "studentId", "score", "recordedByMembershipId", "createdAt", "updatedAt")
+        VALUES ('a9a9a9a9-a9a9-4a9a-8a9a-a9a9a9a9a9a9', '${schoolOne}', 'a5a5a5a5-a5a5-4a5a-8a5a-a5a5a5a5a5a5', 'a4a4a4a4-a4a4-4a4a-8a4a-a4a4a4a4a4a4', '16.00', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `)).rejects.toThrow();
+      await db.exec("ROLLBACK; RESET ROLE;");
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(db.exec(`UPDATE "AssessmentScore" SET "score" = '16.00' WHERE "id" = 'a6a6a6a6-a6a6-4a6a-8a6a-a6a6a6a6a6a6'`)).rejects.toThrow();
+      await db.exec("ROLLBACK; RESET ROLE;");
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(db.exec(`
+        INSERT INTO "TermResultFinalization" ("id", "schoolId", "classId", "subjectId", "termId", "academicYearId", "status", "assessmentCount", "studentCount", "completeCount", "incompleteCount", "finalizedByMembershipId", "finalizedAt", "createdAt", "updatedAt")
+        VALUES ('b9b9b9b9-b9b9-4b9b-8b9b-b9b9b9b9b9b9', '${schoolTwo}', 'dddddddd-dddd-4ddd-8ddd-ddddddddddd2', 'b3b3b3b3-b3b3-4b3b-8b3b-b3b3b3b3b3b3', 'b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2', 'b1b1b1b1-b1b1-4b1b-8b1b-b1b1b1b1b1b1', 'FINALIZED', 1, 1, 0, 1, 'ffffffff-ffff-4fff-8fff-fffffffffff2', now(), now(), now());
+      `)).rejects.toThrow();
+      await db.exec("ROLLBACK; RESET ROLE;");
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await db.exec(`UPDATE "TermResultFinalization" SET "status" = 'REOPENED', "reopenedByMembershipId" = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', "reopenedAt" = now(), "updatedAt" = now() WHERE "id" = 'a7a7a7a7-a7a7-4a7a-8a7a-a7a7a7a7a7a7'`);
+      await db.exec(`UPDATE "AssessmentScore" SET "score" = '16.00' WHERE "id" = 'a6a6a6a6-a6a6-4a6a-8a6a-a6a6a6a6a6a6'`);
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
   it("enforces positive fee/payment amounts and consistent invoice balances", async () => {
     const db = await createMigratedDatabase();
     try {
