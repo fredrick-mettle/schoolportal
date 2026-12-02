@@ -14,7 +14,8 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:seed": "tsx prisma/seed.ts",
-    "db:studio": "prisma studio"
+    "db:studio": "prisma studio",
+    "demo:seed:sql": "tsx scripts/demo/generate-seed.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",
