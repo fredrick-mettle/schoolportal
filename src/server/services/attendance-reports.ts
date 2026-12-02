@@ -154,7 +154,7 @@ export async function getAttendanceReportWorkspace({
     });
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Accra" });
 
-    const terms = await tx.$queryRaw<AttendanceReportWorkspaceData["terms"][]>`
+    const terms = await tx.$queryRaw<AttendanceReportWorkspaceData["terms"]>`
       SELECT
         term."id",
         term."name",
