@@ -722,7 +722,9 @@ model StudentPhoto {
   studentId              String           @db.Uuid
   mimeType               String
   sizeBytes              Int
-  data                   Bytes            @db.Bytea
+  // Prisma maps `Bytes` to PostgreSQL `bytea` natively; the redundant
+  // `@db.Bytea` attribute is rejected by Prisma 7's schema validator.
+  data                   Bytes
   uploadedByMembershipId String           @db.Uuid
   createdAt              DateTime         @default(now())
   updatedAt              DateTime         @updatedAt
