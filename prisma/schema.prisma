@@ -65,6 +65,14 @@ enum StudentStatus {
   ARCHIVED
 }
 
+enum GuardianConsentMethod {
+  SIGNED_FORM
+  VERBAL
+  WHATSAPP_OR_SMS_REPLY
+  EMAIL
+  OTHER
+}
+
 enum AttendanceStatus {
   PRESENT
   ABSENT
@@ -177,10 +185,12 @@ model SchoolSettings {
   headteacherSignatureKey String?
   attendanceLockDays   Int      @default(3)
   absenceAlertsEnabled Boolean  @default(false)
+  absenceAlertDays     Int      @default(3)
   onlinePaymentsEnabled Boolean @default(false)
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
   school               School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
 }
 
 model SchoolMembership {
@@ -205,6 +215,7 @@ model SchoolMembership {
   signedOffTermResults TermResultFinalization[] @relation("TermResultSignOff")
   reversedPayments FeePayment[] @relation("PaymentReverser")
   uploadedStudentPhotos StudentPhoto[] @relation("StudentPhotoUploader")
+  recordedStudentConsents Student[] @relation("StudentConsentRecorder")
 
   @@unique([schoolId, userId])
   @@unique([id, schoolId])
@@ -376,9 +387,14 @@ model Student {
   gender          StudentGender   @default(UNSPECIFIED)
   photoStorageKey String?
   status          StudentStatus   @default(ACTIVE)
+  consentMethod           GuardianConsentMethod?
+  consentCollectedAt      DateTime?
+  consentReference        String?
+  consentByMembershipId   String?          @db.Uuid
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
   school          School          @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  consentBy       SchoolMembership? @relation("StudentConsentRecorder", fields: [consentByMembershipId, schoolId], references: [id, schoolId], onDelete: NoAction, onUpdate: Cascade)
   enrollments     StudentEnrollment[]
   guardians       StudentGuardian[]
   attendance      AttendanceRecord[]
@@ -392,6 +408,7 @@ model Student {
   @@unique([id, schoolId])
   @@index([schoolId, status, fullName])
   @@index([schoolId, createdAt])
+  @@index([schoolId, consentMethod])
 }
 
 model StudentEnrollment {

@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   BadgePercent,
   CheckCircle2,
+  Download,
   FileText,
   LoaderCircle,
   Plus,
@@ -270,7 +271,11 @@ export function FeeManager({ data }: { data: FeeManagementData }) {
     <div className="space-y-5">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div><p className="eyebrow">Finance workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">School fees</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Set class and term fees, issue student invoices, apply discounts or waivers, and record verified payments. Receipts can be reversed when an entry is wrong. No payment provider is connected.</p></div>
-        <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Bursar and school leadership only</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Bursar and school leadership only</span>
+          <a href="/api/school/fees/export?type=invoices" className={buttonClassName("secondary", "min-h-10 px-3 text-xs")}><Download size={14} /> Invoice CSV</a>
+          <a href="/api/school/fees/export?type=payments" className={buttonClassName("secondary", "min-h-10 px-3 text-xs")}><ReceiptText size={14} /> Receipt CSV</a>
+        </div>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">

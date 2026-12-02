@@ -13,7 +13,7 @@ export default async function SchoolSetupPage() {
   const data = await withTenantContext(context.schoolId, async (tx) => {
     const [school, settings, academicYears, classes, subjects, teachers, assignments] = await Promise.all([
       tx.school.findUnique({ where: { id: context.schoolId }, select: { name: true } }),
-      tx.schoolSettings.findUnique({ where: { schoolId: context.schoolId }, select: { address: true, phone: true, motto: true, headteacherName: true } }),
+      tx.schoolSettings.findUnique({ where: { schoolId: context.schoolId }, select: { address: true, phone: true, motto: true, headteacherName: true, attendanceLockDays: true, absenceAlertsEnabled: true, absenceAlertDays: true } }),
       tx.academicYear.findMany({
         where: { schoolId: context.schoolId },
         orderBy: { startsOn: "desc" },

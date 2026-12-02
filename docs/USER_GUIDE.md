@@ -1,4 +1,4 @@
-# SchoolDesk user guide — Phases 1–11
+# SchoolDesk user guide — Phases 1–12
 
 ## School administrator / headteacher
 
@@ -32,7 +32,11 @@ All profile, calendar, class, subject, teacher, and assignment changes are valid
 
 An active student record may carry one private profile photograph. Open the student’s details and use **Student photo** to upload a JPEG, PNG, or WebP image of at most 2 MB, replace the stored image, or remove it. Photos are stored inside the school’s own database records, are visible only to School Admins, Headteachers, and Teachers, and can only be changed by a School Admin or Headteacher; uploads and removals are audit-logged. Photographs are still not shown to parents because parent access is not enabled. Obtain the school’s required parental consent before attaching a child’s image.
 
-Guardian contacts are stored as invited school memberships for future parent access. They cannot sign in yet; no OTP, SMS, WhatsApp message, or invitation is sent. Parent access is not enabled. Class transfers, re-enrollment, guardian editing after creation, bulk import, and guardian-consent recording are not implemented. Before entering child data, the school must verify its lawful authority, provide required privacy notices, and obtain any required parent/guardian consent; the current form does not capture consent.
+**Guardian contacts.** Open a student's details to add, correct, or unlink a contact without re-creating the student. A contact is identified by their Ghana phone number, so re-entering a number that already belongs to a guardian in the school links that same person rather than creating a second one; if that guardian is already linked to the child, the existing link is updated instead of duplicated. Up to four contacts may be linked, and exactly one may be marked primary — the office uses that contact first. Unlinking removes only this child's link: the guardian account, their other children, and all history stay in the records. Name and email live on the guardian's SchoolDesk account, so they can only be changed here while that account belongs to this school alone.
+
+Guardian contacts are stored as invited school memberships for future parent access. They cannot sign in yet; no OTP, SMS, WhatsApp message, or invitation is sent. Class transfers, re-enrollment, and bulk import are not implemented.
+
+**Guardian consent.** In the same panel, record the school's consent decision for processing that child's data: how it was collected (signed form, verbal statement witnessed by staff, WhatsApp/SMS reply, email, or another documented method), the date it was collected, and an optional reference such as a form number. A partially completed record is rejected, and a future collection date is refused. The student list shows who is still missing consent, and clearing a record is explicit and audit-logged. This is the school's own record of a decision — not an electronic signature, not a legal opinion, and not a substitute for delivering a privacy notice. Recording consent never blocks the rest of the workspace; the school decides what an unconsented record may be used for.
 
 ### Manage class fees and invoices
 
@@ -47,6 +51,8 @@ School Admins and Headteachers can use **School fees**, as can the Bursar. Teach
 
 Only record money the school has received and verified. This screen records the school's report of a payment; it does not connect to a bank, verify MoMo, process online checkout, or send a receipt to a parent.
 
+**Exporting invoices and receipts.** Use **Invoice CSV** or **Receipt CSV** in the page header to download the school's own records as a spreadsheet file. Add a term filter first if you want one term only. The invoice file lists each invoice with its billed total, recorded discount and reason, amount paid, and outstanding balance; voided invoices are left out. The receipt file lists one row per receipt — a receipt allocated across several invoices is shown once with its invoice count — and separates recorded totals from reversed ones, with the reversal reason. Both files carry the school name, scope, and totals in their header rows, are capped at 1,000 rows with a warning row when a file would be longer, and note that no payment provider was contacted. Each download is audit-logged.
+
 **Discounts and waivers.** Under **Discounts and waivers**, choose the invoice, enter the *total* discount you want on that invoice (not an extra amount), and give a reason such as a scholarship or partial waiver. A discount lowers the amount due, cannot remove the whole invoice balance, and cannot fall below what the student has already paid. Enter `0.00` to remove an existing discount. The invoice status and school totals recalculate, and every change is audit-logged.
 
 **Reversing a payment.** Under **Reverse a payment**, choose the recorded receipt and explain why (for example, a duplicate entry or a transfer that bounced). The receipt amount returns to the student balance, the invoice status recalculates, and the payment row stays on file marked as reversed with your reason and the time of the correction. Payment amounts, receipt numbers, and allocations can never be edited or deleted — reverse the entry and record a new payment instead. Reversing does not move money: refund the payer through the school's normal process and keep their proof of the reversal. Provider-backed refunds and online checkout are not enabled.
@@ -59,7 +65,17 @@ Only record money the school has received and verified. This screen records the 
 4. Save marks. The default school lock window allows changes for today and the previous three calendar days. Older dates are read-only; the lock window cannot currently be changed in the UI. Existing marks can be corrected within the open window by selecting the right status, but cannot be cleared/deleted.
 5. Optional notes should be brief. Do not enter sensitive health or personal details. Attendance changes are recorded in the school audit log. No parent alerts or messages are sent.
 
-The school overview's attendance totals and seven-day chart update from saved attendance records. Attendance does not currently produce term reports or exports.
+The school overview's attendance totals and seven-day chart update from saved attendance records.
+
+### Read an attendance term report
+
+1. On the attendance screen, choose **Term report** (or open **Attendance → Term report**) and pick a class and a term. School Admins and Headteachers see every active class; Teachers see the classes assigned to them for that term's academic year.
+2. Read the summary cards first: how many days of registers exist for the term, how many students are on the report, the class presence rate, and the number of unexcused absence days. Rates cover only days that were actually registered, so a term with no marks says "No marks yet" instead of 0%, and an unregistered day is never counted as an absence.
+3. The per-student table shows present, absent, late, and excused day counts, days marked, presence and absence rates, and the last day marked, with class totals in the last row. A late arrival counts as attended; an excused day is not treated as an unexcused absence.
+4. Choose **Print report** for a paper copy or **Download CSV** for a spreadsheet. The download contains the same numbers as the screen, plus an **on follow-up list** flag, and it includes no contact details except in the follow-up section described below.
+5. A class with more than 500 students is not shown on screen; the CSV export (up to 5,000 students) is the way to review a roster that large.
+
+**Absence follow-up list.** A School Admin or Headteacher can turn on absence alerts in **School setup → School profile**: choose the threshold in days (1–20; three days by default). When it is on, the term report lists every student whose recorded absences have reached that threshold, with their last absent day, the primary guardian's name and number, and whether consent is recorded — so the class teacher and office can follow up in their own process. SchoolDesk sends no SMS, WhatsApp, or email, and it does not record that a call was made; the list is a worklist inside the school, and the report says so. Teachers can read the list but cannot change the school threshold. Rosters, not registers, drive the list: a child with no mark on any day is reported as "no marks" rather than as absent.
 
 ### Enter marks and configure assessment grades
 
@@ -107,11 +123,11 @@ The current console does not bill schools or calculate platform revenue. It does
 
 ## Bursar / accountant
 
-The dashboard is finance-scoped: it shows recorded school-fee totals, discounts applied, outstanding invoices, and recent payments. Use **School fees** to manage fee structures, generate invoices, apply a discount or waiver with a reason, search balances, record verified cash/MoMo/bank-transfer payments, and reverse a wrongly entered receipt. It does not show attendance or academic-result information. Reversals correct the school's own record — money is never moved by SchoolDesk. Payment-provider verification, provider-backed refunds, and online checkout are not enabled.
+The dashboard is finance-scoped: it shows recorded school-fee totals, discounts applied, outstanding invoices, and recent payments. Use **School fees** to manage fee structures, generate invoices, apply a discount or waiver with a reason, search balances, record verified cash/MoMo/bank-transfer payments, and reverse a wrongly entered receipt. Use **Invoice CSV** and **Receipt CSV** in the page header for the termly bookkeeping file, filtered by term when needed. It does not show attendance or academic-result information. Reversals correct the school's own record — money is never moved by SchoolDesk. Payment-provider verification, provider-backed refunds, and online checkout are not enabled.
 
 ## Teacher
 
-Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and the complete weighted term average; teachers cannot change the grade scale. Teachers may set or change an assessment weight and finalize term results for their own class and subject, and may add the teacher remark on a finalized snapshot, but only school leadership may moderate or add headteacher comments, sign off, publish, or reopen finalized results. **Report cards** shows the finalized subjects assigned to you for printing or CSV export. Parent sharing is not enabled.
+Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and the complete weighted term average; teachers cannot change the grade scale. Teachers may set or change an assessment weight and finalize term results for their own class and subject, and may add the teacher remark on a finalized snapshot, but only school leadership may moderate or add headteacher comments, sign off, publish, or reopen finalized results. **Report cards** shows the finalized subjects assigned to you for printing or CSV export. **Attendance → Term report** shows the same classes you are assigned to for that term's academic year, including the absence follow-up list, and you may download its CSV; the alert threshold itself is set by school leadership. Parent sharing is not enabled.
 
 ## Parent / guardian
 

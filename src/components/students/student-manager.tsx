@@ -20,6 +20,7 @@ import {
   UsersRound,
 } from "lucide-react";
 import { buttonClassName } from "@/components/ui/button";
+import { formatGhanaDate } from "@/lib/format";
 
 type StudentData = {
   id: string;
@@ -36,7 +37,21 @@ type StudentData = {
     isPrimary: boolean;
     parentProfile: { membership: { user: { fullName: string; email: string | null; phoneE164: string | null; status: string } } };
   }>;
+  consentMethod?: string | null;
+  consentCollectedAt?: Date | string | null;
+  consentReference?: string | null;
+  consentBy?: { user: { fullName: string } } | null;
 };
+
+const CONSENT_METHODS = [
+  { value: "SIGNED_FORM", label: "Signed consent form" },
+  { value: "VERBAL", label: "Verbal statement (staff witnessed)" },
+  { value: "WHATSAPP_OR_SMS_REPLY", label: "WhatsApp or SMS reply" },
+  { value: "EMAIL", label: "Email" },
+  { value: "OTHER", label: "Other documented method" },
+] as const;
+
+const consentLabel = (method?: string | null) => CONSENT_METHODS.find((entry) => entry.value === method)?.label ?? null;
 
 type StudentManagerData = {
   classes: Array<{ id: string; name: string; stream: string; level: number | null }>;
@@ -269,11 +284,7 @@ function StudentCard({ student, busy, mutate }: { student: StudentData; busy: bo
             <h4 className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Student photo</h4>
             <PhotoManager studentId={student.id} photo={student.photos?.[0]} name={student.fullName} busy={busy} />
           </div>
-          <div>
-            <h4 className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Linked parent / guardian contacts</h4>
-            {student.guardians.length ? <div className="mt-2 space-y-2">{student.guardians.map((guardian) => <div key={guardian.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3"><div className="flex flex-wrap items-center gap-2"><p className="text-xs font-semibold text-slate-800">{guardian.parentProfile.membership.user.fullName}</p>{guardian.isPrimary && <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[9px] font-bold text-teal-700">Primary</span>}</div><p className="mt-1 text-[10px] text-slate-500">{guardian.relationship} · {guardian.parentProfile.membership.user.phoneE164 || "No phone"}</p>{guardian.parentProfile.membership.user.email && <p className="mt-1 break-all text-[10px] text-slate-500">{guardian.parentProfile.membership.user.email}</p>}</div>)}</div> : <p className="mt-2 rounded-lg bg-slate-50 px-3 py-4 text-[11px] text-slate-500">No guardian linked. Add contacts when the student record is created; additional guardian management is not available yet.</p>}
-            <div className="mt-3 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2.5 text-[10px] leading-5 text-blue-900">Parent access is not enabled. No OTP has been sent, and a contact link does not grant portal sign-in.</div>
-          </div>
+          <GuardianPanel student={student} busy={busy} mutate={mutate} />
           <div>
             <h4 className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Update student profile</h4>
             <form onSubmit={updateStudent} className="mt-2 grid gap-3 sm:grid-cols-2">
@@ -290,6 +301,113 @@ function StudentCard({ student, busy, mutate }: { student: StudentData; busy: bo
       </details>
     </article>
   );
+}
+
+function GuardianPanel({ student, busy, mutate }: { student: StudentData; busy: boolean; mutate: (payload: Mutation) => Promise<boolean> }) {
+  const [mode, setMode] = useState<"view" | "add" | "edit">("view");
+  const [form, setForm] = useState({ guardianId: "", fullName: "", phone: "", email: "", relationship: "Guardian", isPrimary: false });
+  const [consentForm, setConsentForm] = useState({ method: student.consentMethod ?? "", collectedOn: asDate(student.consentCollectedAt), reference: student.consentReference ?? "" });
+  const [consentOpen, setConsentOpen] = useState(false);
+  const guardians = student.guardians;
+  const hasPrimary = guardians.some((guardian) => guardian.isPrimary);
+  const canAdd = guardians.length < 4;
+
+  function closeForm() {
+    setMode("view");
+    setForm({ guardianId: "", fullName: "", phone: "", email: "", relationship: "Guardian", isPrimary: false });
+  }
+
+  function startAdd() {
+    setForm({ guardianId: "", fullName: "", phone: "", email: "", relationship: "Guardian", isPrimary: !hasPrimary });
+    setMode("add");
+  }
+
+  function startEdit(guardian: StudentData["guardians"][number]) {
+    setForm({
+      guardianId: guardian.id,
+      fullName: guardian.parentProfile.membership.user.fullName,
+      phone: guardian.parentProfile.membership.user.phoneE164 ?? "",
+      email: guardian.parentProfile.membership.user.email ?? "",
+      relationship: guardian.relationship,
+      isPrimary: guardian.isPrimary,
+    });
+    setMode("edit");
+  }
+
+  async function saveGuardian(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const payload: Mutation = {
+      action: "save-guardian",
+      studentId: student.id,
+      fullName: form.fullName.trim(),
+      phone: form.phone.trim(),
+      email: form.email.trim(),
+      relationship: form.relationship.trim(),
+      isPrimary: form.isPrimary,
+    };
+    if (form.guardianId) payload.guardianId = form.guardianId;
+    if (await mutate(payload)) closeForm();
+  }
+
+  async function removeGuardian(guardianId: string) {
+    if (!window.confirm("Unlink this guardian from this student? The guardian account, their other children, and all history stay in the school records.")) return;
+    await mutate({ action: "remove-guardian", studentId: student.id, guardianId });
+  }
+
+  async function saveConsent(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const ok = await mutate({
+      action: "save-consent",
+      studentId: student.id,
+      consentMethod: consentForm.method,
+      consentCollectedAt: consentForm.collectedOn,
+      consentReference: consentForm.reference.trim(),
+    });
+    if (ok) setConsentOpen(false);
+  }
+
+  async function clearConsent() {
+    if (!window.confirm("Clear the recorded consent for this student? The directory will then show no consent on file, which blocks nothing but is visible on audits.")) return;
+    await mutate({ action: "save-consent", studentId: student.id, clearConsent: true });
+  }
+
+  return <div>
+    <h4 className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Parent / guardian contacts</h4>
+    {guardians.length ? <div className="mt-2 space-y-2">{guardians.map((guardian) => <div key={guardian.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><p className="text-xs font-semibold text-slate-800">{guardian.parentProfile.membership.user.fullName}</p>{guardian.isPrimary ? <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[9px] font-bold text-teal-700">Primary</span> : null}<span className="rounded-full bg-slate-100 px-2 py-0.5 text-[9px] font-semibold text-slate-500">{guardian.parentProfile.membership.user.status === "ACTIVE" ? "Account active" : "Invite pending"}</span></div>
+          <p className="mt-1 text-[10px] text-slate-500">{guardian.relationship} · {guardian.parentProfile.membership.user.phoneE164 || "No phone"}{guardian.parentProfile.membership.user.email ? ` · ${guardian.parentProfile.membership.user.email}` : ""}</p>
+        </div>
+        <div className="flex shrink-0 gap-1.5"><button type="button" disabled={busy} onClick={() => startEdit(guardian)} className="min-h-8 rounded-lg border border-slate-200 bg-white px-2 text-[10px] font-semibold text-slate-600 hover:bg-slate-100">Edit</button><button type="button" disabled={busy} onClick={() => void removeGuardian(guardian.id)} className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-rose-200 bg-white px-2 text-[10px] font-semibold text-rose-700 hover:bg-rose-50"><Trash2 size={12} /> Unlink</button></div>
+      </div>
+    </div>)}</div> : <p className="mt-2 rounded-lg bg-slate-50 px-3 py-4 text-[11px] leading-5 text-slate-500">No guardian linked yet. Add at least one contact so the school holds a verified emergency number for this child.</p>}
+    {!hasPrimary && guardians.length > 0 && <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-[10px] leading-5 text-amber-900">No primary contact is set. Choose one so the office knows who to call first.</p>}
+
+    {mode === "view" ? <button type="button" disabled={busy || !canAdd} onClick={startAdd} className={buttonClassName("secondary", "mt-3 min-h-9 w-full px-3 text-[10px]")}>{canAdd ? <><Plus size={13} /> Add a guardian contact</> : "Remove a contact to add another (maximum four)"}</button>
+      : <form onSubmit={saveGuardian} className="mt-3 grid gap-3 rounded-xl border border-slate-200 bg-white p-3 sm:grid-cols-2">
+        <p className="text-[10px] font-bold uppercase tracking-wide text-slate-400 sm:col-span-2">{mode === "add" ? "New guardian contact" : "Edit guardian contact"}</p>
+        <Field label="Full name" htmlFor={`guardian-name-${student.id}`}><input id={`guardian-name-${student.id}`} className="field-control" required minLength={2} maxLength={120} value={form.fullName} disabled={busy} onChange={(event) => setForm((current) => ({ ...current, fullName: event.target.value }))} /></Field>
+        <Field label="Ghana phone" htmlFor={`guardian-phone-${student.id}`} hint="The phone number identifies the guardian account; reusing a number links the same person."><input id={`guardian-phone-${student.id}`} className="field-control" required inputMode="tel" maxLength={24} placeholder="024 123 4567" value={form.phone} disabled={busy} onChange={(event) => setForm((current) => ({ ...current, phone: event.target.value }))} /></Field>
+        <Field label="Relationship" htmlFor={`guardian-relationship-${student.id}`}><input id={`guardian-relationship-${student.id}`} className="field-control" required minLength={2} maxLength={40} value={form.relationship} disabled={busy} onChange={(event) => setForm((current) => ({ ...current, relationship: event.target.value }))} /></Field>
+        <Field label="Email (optional)" htmlFor={`guardian-email-${student.id}`}><input id={`guardian-email-${student.id}`} type="email" className="field-control" maxLength={254} value={form.email} disabled={busy} onChange={(event) => setForm((current) => ({ ...current, email: event.target.value }))} /></Field>
+        <label className="flex items-start gap-2 text-[10px] font-semibold text-slate-600 sm:col-span-2"><input type="checkbox" className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600" checked={form.isPrimary} disabled={busy} onChange={(event) => setForm((current) => ({ ...current, isPrimary: event.target.checked }))} /> Set as the primary contact for {student.fullName}</label>
+        <div className="flex flex-wrap gap-2 sm:col-span-2"><button type="submit" disabled={busy} className={buttonClassName("primary", "min-h-9 px-3 text-[10px]")}>{busy ? <LoaderCircle size={13} className="animate-spin" /> : <CircleCheck size={13} />} Save contact</button><button type="button" disabled={busy} onClick={closeForm} className={buttonClassName("ghost", "min-h-9 px-3 text-[10px]")}>Cancel</button></div>
+        <p className="text-[10px] leading-5 text-slate-400 sm:col-span-2">Name and email live on the guardian’s SchoolDesk account, so they can only be changed here while that account belongs to this school alone. A pending contact cannot sign in: no OTP, invitation, or message is sent.</p>
+      </form>}
+
+    <h4 className="mt-5 text-[10px] font-bold uppercase tracking-wide text-slate-400">Guardian consent</h4>
+    {student.consentMethod ? <div className="mt-2 rounded-lg border border-teal-100 bg-teal-50 p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2"><div><p className="text-[11px] font-bold text-teal-900">{consentLabel(student.consentMethod)}</p><p className="mt-1 text-[10px] leading-5 text-teal-900/80">Collected {asDate(student.consentCollectedAt) ? formatGhanaDate(student.consentCollectedAt!) : "date not recorded"}{student.consentReference ? ` · reference ${student.consentReference}` : ""}{student.consentBy ? ` · recorded by ${student.consentBy.user.fullName}` : ""}</p></div><div className="flex shrink-0 gap-1.5"><button type="button" disabled={busy} onClick={() => setConsentOpen((current) => !current)} className="min-h-8 rounded-lg border border-teal-200 bg-white px-2 text-[10px] font-semibold text-teal-800 hover:bg-teal-50">{consentOpen ? "Close" : "Correct"}</button><button type="button" disabled={busy} onClick={() => void clearConsent()} className="min-h-8 rounded-lg border border-slate-200 bg-white px-2 text-[10px] font-semibold text-slate-600 hover:bg-slate-100">Clear</button></div></div>
+      <p className="mt-2 text-[10px] leading-5 text-teal-900/70">This records the school’s own consent decision for processing child data. It is not a legal opinion; keep the signed form on file.</p>
+    </div> : <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-[10px] leading-5 text-amber-900">No consent recorded. The student directory can still hold records, but the school should document the lawful basis before adding more child or finance data.</p>}
+    {(consentOpen || !student.consentMethod) && <form onSubmit={saveConsent} className="mt-3 grid gap-3 rounded-xl border border-slate-200 bg-white p-3 sm:grid-cols-2">
+      <Field label="How consent was collected" htmlFor={`consent-method-${student.id}`}><select id={`consent-method-${student.id}`} className="field-control" required value={consentForm.method} disabled={busy} onChange={(event) => setConsentForm((current) => ({ ...current, method: event.target.value }))}><option value="" disabled>Choose a method…</option>{CONSENT_METHODS.map((method) => <option key={method.value} value={method.value}>{method.label}</option>)}</select></Field>
+      <Field label="Date collected" htmlFor={`consent-date-${student.id}`}><input id={`consent-date-${student.id}`} type="date" className="field-control" required max={new Date().toISOString().slice(0, 10)} value={consentForm.collectedOn} disabled={busy} onChange={(event) => setConsentForm((current) => ({ ...current, collectedOn: event.target.value }))} /></Field>
+      <Field label="Reference (optional)" htmlFor={`consent-reference-${student.id}`} hint="Form number or file reference, 2–80 characters."><input id={`consent-reference-${student.id}`} className="field-control" maxLength={80} placeholder="e.g. CONSENT-2026-014" value={consentForm.reference} disabled={busy} onChange={(event) => setConsentForm((current) => ({ ...current, reference: event.target.value }))} /></Field>
+      <div className="flex items-end"><button type="submit" disabled={busy} className={buttonClassName("primary", "min-h-9 w-full px-3 text-[10px]")}>{busy ? <LoaderCircle size={13} className="animate-spin" /> : <ShieldCheck size={13} />} Record consent</button></div>
+    </form>}
+    <div className="mt-3 rounded-lg border border-blue-100 bg-blue-50 px-3 py-2.5 text-[10px] leading-5 text-blue-900">Parent access is not enabled. No OTP has been sent, and a contact link does not grant portal sign-in.</div>
+  </div>;
 }
 
 function PhotoImage({ src, alt, className, size }: { src: string; alt: string; className: string; size: number }) {

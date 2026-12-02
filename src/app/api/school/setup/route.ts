@@ -24,6 +24,11 @@ const payloadSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("set-subject-status"), subjectId: id, isActive: z.boolean() }),
   z.object({ action: z.literal("create-teacher"), fullName: z.string().trim().min(2).max(120), email: z.string().trim().email().max(254).transform((value) => value.toLowerCase()), phone: z.string().trim().min(9).max(24), staffNumber: z.string().trim().max(32).optional().default(""), jobTitle: z.string().trim().max(80).optional().default("Teacher"), initialPassword: z.string().min(12).max(72).refine((value) => Buffer.byteLength(value, "utf8") <= 72) }),
   z.object({ action: z.literal("assign-teacher"), classId: id, subjectId: id, teacherProfileId: id, academicYearId: id }),
+  z.object({
+    action: z.literal("save-absence-alerts"),
+    absenceAlertsEnabled: z.boolean(),
+    absenceAlertDays: z.number().int().min(1).max(20),
+  }),
 ]);
 
 type SetupPayload = z.infer<typeof payloadSchema>;
@@ -85,6 +90,20 @@ export async function POST(request: Request) {
           await writeAudit(tx, context.schoolId, context.userId, "SCHOOL_PROFILE_UPDATED", "School", context.schoolId);
           return { message: "School profile saved." };
         }
+        case "save-absence-alerts": {
+          await tx.schoolSettings.upsert({
+            where: { schoolId: context.schoolId },
+            create: { schoolId: context.schoolId, absenceAlertsEnabled: payload.absenceAlertsEnabled, absenceAlertDays: payload.absenceAlertDays },
+            update: { absenceAlertsEnabled: payload.absenceAlertsEnabled, absenceAlertDays: payload.absenceAlertDays },
+          });
+          await writeAudit(tx, context.schoolId, context.userId, "ATTENDANCE_ALERT_SETTINGS_UPDATED", "School", context.schoolId);
+          return {
+            message: payload.absenceAlertsEnabled
+              ? `Absence follow-up list saved. Students reach ${payload.absenceAlertDays} marked absent day${payload.absenceAlertDays === 1 ? "" : "s"} before they appear on it.`
+              : "Absence follow-up list turned off. Term reports still show absence counts.",
+          };
+        }
+
         case "create-year": {
           const year = await tx.academicYear.create({ data: { schoolId: context.schoolId, name: payload.name, startsOn: dateAtUtcMidnight(payload.startsOn), endsOn: dateAtUtcMidnight(payload.endsOn), status: "PLANNED" } });
           await writeAudit(tx, context.schoolId, context.userId, "ACADEMIC_YEAR_CREATED", "AcademicYear", year.id);

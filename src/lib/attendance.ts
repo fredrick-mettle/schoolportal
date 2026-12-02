@@ -35,6 +35,54 @@ export function getAttendanceLockReason({
   return null;
 }
 
+export type AttendanceCounts = {
+  presentDays: number;
+  absentDays: number;
+  lateDays: number;
+  excusedDays: number;
+};
+
+export type AttendanceSummary = AttendanceCounts & {
+  /** Every day on which this student has any saved mark. */
+  markedDays: number;
+  /** Percentage points × 100 of marked days where the student was in school (present or late). */
+  presenceRateBasisPoints: number | null;
+  /** Percentage points × 100 of marked days recorded as an unexcused absence. */
+  absenceRateBasisPoints: number | null;
+};
+
+/**
+ * Term roll-up maths for attendance reports. Presence counts a late arrival as
+ * attended (the student was in school), while excused days are removed from the
+ * absence rate so a child with a doctor's note is not treated as truant.
+ */
+export function summarizeAttendance(counts: AttendanceCounts): AttendanceSummary {
+  const safe = (value: number) => (Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
+  const presentDays = safe(counts.presentDays);
+  const absentDays = safe(counts.absentDays);
+  const lateDays = safe(counts.lateDays);
+  const excusedDays = safe(counts.excusedDays);
+  const markedDays = presentDays + absentDays + lateDays + excusedDays;
+  if (!markedDays) {
+    return { presentDays, absentDays, lateDays, excusedDays, markedDays, presenceRateBasisPoints: null, absenceRateBasisPoints: null };
+  }
+  const rate = (numerator: number) => Number((BigInt(numerator * 10_000) + BigInt(markedDays) / 2n) / BigInt(markedDays));
+  return {
+    presentDays,
+    absentDays,
+    lateDays,
+    excusedDays,
+    markedDays,
+    presenceRateBasisPoints: rate(presentDays + lateDays),
+    absenceRateBasisPoints: rate(absentDays),
+  };
+}
+
+export function formatAttendanceRate(basisPoints: number | null) {
+  if (basisPoints === null) return "No marks yet";
+  return `${(basisPoints / 100).toFixed(2)}%`;
+}
+
 export function attendanceLockMessage(reason: AttendanceLockReason) {
   switch (reason) {
     case "INVALID_DATE": return "Choose a valid attendance date.";

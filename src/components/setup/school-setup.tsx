@@ -15,6 +15,7 @@ import {
   CircleAlert,
   CircleCheck,
   GraduationCap,
+  BellRing,
   LoaderCircle,
   Plus,
   School,
@@ -35,7 +36,7 @@ type TabId = (typeof tabs)[number]["id"];
 
 type SetupData = {
   school: { name: string } | null;
-  settings: { address: string | null; phone: string | null; motto: string | null; headteacherName: string | null } | null;
+  settings: { address: string | null; phone: string | null; motto: string | null; headteacherName: string | null; attendanceLockDays: number; absenceAlertsEnabled: boolean; absenceAlertDays: number } | null;
   academicYears: Array<{
     id: string;
     name: string;
@@ -111,6 +112,10 @@ export function SchoolSetup({ data }: { data: SetupData }) {
     phone: data.settings?.phone ?? "",
     motto: data.settings?.motto ?? "",
     headteacherName: data.settings?.headteacherName ?? "",
+  });
+  const [alerts, setAlerts] = useState({
+    absenceAlertsEnabled: data.settings?.absenceAlertsEnabled ?? false,
+    absenceAlertDays: String(data.settings?.absenceAlertDays ?? 3),
   });
   const [yearForm, setYearForm] = useState({ name: "", startsOn: "", endsOn: "" });
   const [termForm, setTermForm] = useState({ academicYearId: "", termNumber: "1", startsOn: "", endsOn: "", nextTermOpensOn: "" });
@@ -218,6 +223,16 @@ export function SchoolSetup({ data }: { data: SetupData }) {
               <div className="sm:col-span-2"><Field label="School address" htmlFor="school-address"><textarea id="school-address" className="field-control min-h-24 resize-y" maxLength={240} autoComplete="street-address" placeholder="Street, town or district, region" value={profile.address} onChange={(event) => setProfile((current) => ({ ...current, address: event.target.value }))} /></Field></div>
               <div className="sm:col-span-2"><Field label="School motto (optional)" htmlFor="school-motto"><input id="school-motto" className="field-control" maxLength={160} placeholder="A short motto for your school" value={profile.motto} onChange={(event) => setProfile((current) => ({ ...current, motto: event.target.value }))} /></Field></div>
               <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2"><p className="text-[11px] text-slate-400">School code and timezone are managed by SchoolDesk support.</p><button type="submit" disabled={busy} className={buttonClassName("primary", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <Check size={15} />} Save school profile</button></div>
+            </form>
+            <form className="mt-6 grid gap-4 border-t border-slate-100 pt-6 sm:grid-cols-[minmax(0,1fr)_140px_auto] sm:items-end" onSubmit={(event) => submit(event, { action: "save-absence-alerts", absenceAlertsEnabled: alerts.absenceAlertsEnabled, absenceAlertDays: Number(alerts.absenceAlertDays) })}>
+              <div>
+                <p className="text-sm font-bold text-navy-900">Absence follow-up list</p>
+                <p className="mt-1 text-[11px] leading-5 text-slate-500">Choose when a student appears on the attendance report’s follow-up list. SchoolDesk sends no SMS or WhatsApp alert — the list is a working list for the class teacher and school office, so keep contact with families inside your own process.</p>
+                <label className="mt-3 inline-flex cursor-pointer items-start gap-2.5 text-xs font-semibold text-slate-700"><input type="checkbox" className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600" checked={alerts.absenceAlertsEnabled} disabled={busy} onChange={(event) => setAlerts((current) => ({ ...current, absenceAlertsEnabled: event.target.checked }))} /> Show the follow-up list on attendance reports</label>
+              </div>
+              <Field label="Alert after (absent days)" htmlFor="absence-alert-days"><input id="absence-alert-days" type="number" inputMode="numeric" min={1} max={20} step={1} required className="field-control" value={alerts.absenceAlertDays} disabled={busy || !alerts.absenceAlertsEnabled} onChange={(event) => setAlerts((current) => ({ ...current, absenceAlertDays: event.target.value }))} /></Field>
+              <button type="submit" disabled={busy} className={buttonClassName("primary", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <BellRing size={15} />} Save follow-up settings</button>
+              <p className="text-[11px] leading-5 text-slate-400 sm:col-span-3">Attendance marks stay editable for today and the previous {data.settings?.attendanceLockDays ?? 3} calendar day(s); older dates are read-only on the attendance screen.</p>
             </form>
           </SectionCard>}
 

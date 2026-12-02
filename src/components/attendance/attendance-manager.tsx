@@ -111,7 +111,10 @@ export function AttendanceManager({ data }: { data: AttendanceWorkspaceData }) {
     <div className="space-y-5">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div><p className="eyebrow">Classroom workflow</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Daily attendance</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Mark present, absent, late, or excused for students currently enrolled in the selected class.</p></div>
-        <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Leadership and assigned teachers</div>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Leadership and assigned teachers</span>
+          <Link href="/dashboard/attendance/report" className={buttonClassName("secondary", "min-h-10 px-4 text-xs")}><ClipboardCheck size={14} /> Term report</Link>
+        </div>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
