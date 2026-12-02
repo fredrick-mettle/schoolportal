@@ -201,6 +201,35 @@ describe("demo preview seed", () => {
       "ADM-2026-014:3",
     ]);
     expect(expected.absentDays).toBe(32);
+
+    // The list a visitor actually sees is *not* driven by run length:
+    // `getAttendanceReportWorkspace` flags a pupil when their total absences inside
+    // the selected term reach `absenceAlertDays`
+    // (`students.filter((row) => row.absentDays >= threshold)`), per class. Pinned
+    // here, class by class, so the preview notes can say what the screen shows
+    // without anyone having to click through it to find out.
+    const flagged = await db.query<{ cls: string; admission: string; days: string }>(
+      `SELECT cls."name" || ' ' || cls."stream" AS "cls",
+              st."admissionNumber" AS "admission",
+              count(*) FILTER (WHERE ar."status" = 'ABSENT'::"AttendanceStatus")::text AS "days"
+         FROM "AttendanceRecord" AS ar
+         JOIN "SchoolClass" AS cls ON cls."id" = ar."classId"
+         JOIN "Student" AS st ON st."id" = ar."studentId"
+         JOIN "Term" AS term ON term."id" = $1
+          AND ar."attendanceDate" BETWEEN term."startsOn" AND term."endsOn"
+        GROUP BY cls."name", cls."stream", st."admissionNumber"
+        HAVING count(*) FILTER (WHERE ar."status" = 'ABSENT'::"AttendanceStatus")
+             >= (SELECT "absenceAlertDays" FROM "SchoolSettings" LIMIT 1)
+        ORDER BY cls."name", cls."stream", count(*) FILTER (WHERE ar."status" = 'ABSENT'::"AttendanceStatus") DESC,
+                 st."admissionNumber"`,
+      [MICHAELMAS_ID],
+    );
+    expect(flagged.rows.map((row) => `${row.cls}|${row.admission}|${row.days}`)).toEqual([
+      "Basic 3 A|ADM-2026-008|6",
+      "Basic 3 A|ADM-2026-003|5",
+      "Basic 3 A|ADM-2026-004|3",
+      "Basic 4 A|ADM-2026-014|3",
+    ]);
   }, 60_000);
 
   it("keeps invoice status, discounts, and recorded payments consistent", async () => {
