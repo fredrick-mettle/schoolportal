@@ -1,4 +1,4 @@
-# SchoolDesk user guide — Phases 1–9
+# SchoolDesk user guide — Phases 1–11
 
 ## School administrator / headteacher
 
@@ -30,6 +30,8 @@ All profile, calendar, class, subject, teacher, and assignment changes are valid
 4. Optionally add up to four guardian contacts with a Ghana phone number, relationship, optional email, and one primary contact. Duplicate contact details already tied to an incompatible account are rejected for review.
 5. Search by name or admission number; search terms are sent in the request body and are not added to the page URL. Edit a student profile or mark a student as left/archive the record. These actions close any current enrollment but retain history; records are not hard-deleted.
 
+An active student record may carry one private profile photograph. Open the student’s details and use **Student photo** to upload a JPEG, PNG, or WebP image of at most 2 MB, replace the stored image, or remove it. Photos are stored inside the school’s own database records, are visible only to School Admins, Headteachers, and Teachers, and can only be changed by a School Admin or Headteacher; uploads and removals are audit-logged. Photographs are still not shown to parents because parent access is not enabled. Obtain the school’s required parental consent before attaching a child’s image.
+
 Guardian contacts are stored as invited school memberships for future parent access. They cannot sign in yet; no OTP, SMS, WhatsApp message, or invitation is sent. Parent access is not enabled. Class transfers, re-enrollment, guardian editing after creation, bulk import, and guardian-consent recording are not implemented. Before entering child data, the school must verify its lawful authority, provide required privacy notices, and obtain any required parent/guardian consent; the current form does not capture consent.
 
 ### Manage class fees and invoices
@@ -43,7 +45,11 @@ School Admins and Headteachers can use **School fees**, as can the Bursar. Teach
 5. To enter a payment, select an open invoice and record the amount received. Cash is available without a provider reference; MoMo and bank-transfer entries require a transaction reference. A payment may be a partial instalment, but cannot exceed the invoice balance. Each receipt is allocated to that one invoice.
 6. Check the receipt number in the recent payment list. Repeated submission with the same request ID is protected against creating a duplicate.
 
-Only record money the school has received and verified. This screen records the school's report of a payment; it does not connect to a bank, verify MoMo, process online checkout, or send a receipt to a parent. Payment entries cannot currently be edited, deleted, refunded, or reversed. For a mistake, follow the school's manual reconciliation process and contact support; do not enter a second offsetting payment.
+Only record money the school has received and verified. This screen records the school's report of a payment; it does not connect to a bank, verify MoMo, process online checkout, or send a receipt to a parent.
+
+**Discounts and waivers.** Under **Discounts and waivers**, choose the invoice, enter the *total* discount you want on that invoice (not an extra amount), and give a reason such as a scholarship or partial waiver. A discount lowers the amount due, cannot remove the whole invoice balance, and cannot fall below what the student has already paid. Enter `0.00` to remove an existing discount. The invoice status and school totals recalculate, and every change is audit-logged.
+
+**Reversing a payment.** Under **Reverse a payment**, choose the recorded receipt and explain why (for example, a duplicate entry or a transfer that bounced). The receipt amount returns to the student balance, the invoice status recalculates, and the payment row stays on file marked as reversed with your reason and the time of the correction. Payment amounts, receipt numbers, and allocations can never be edited or deleted — reverse the entry and record a new payment instead. Reversing does not move money: refund the payer through the school's normal process and keep their proof of the reversal. Provider-backed refunds and online checkout are not enabled.
 
 ### Mark daily attendance
 
@@ -66,9 +72,25 @@ The school overview's attendance totals and seven-day chart update from saved at
 
 A per-assessment percentage is calculated as `score ÷ maximum × 100`, rounded half-up to the nearest 0.01 percentage point. A mark correction updates its derived grade. The first scale may be configured after marks exist and then applies to those marks. Once any grade scale exists and at least one mark has been saved in that academic year, the scale becomes read-only for that year.
 
-The **Term result preview** for the selected class/subject gives each eligible assessment equal weight after converting its mark to a percentage. A student is eligible for an assessment only when currently enrolled in that class on its date. If any eligible assessment mark is missing, the preview shows **Incomplete**—it does not assume zero. Complete averages are rounded half-up to 0.01% and use the configured grade bands when available. The preview recalculates from saved marks until results are finalized. Configurable weights, report cards, parent access, and notifications are not enabled.
+Every assessment carries a **term weight** (1 by default) that decides how strongly it counts. Set it when creating the assessment, or use **Change weight** on the assessment screen while results are not finalized; a weight of 0.5 counts half as much as 1 and a weight of 2 counts twice. Percentages are computed against each assessment's own maximum first, so a 12.5 out of 25 quiz and a 40 out of 80 test contribute the same percentage at equal weight.
 
-To finalize, choose **Finalize term results** for the selected class and subject in the active term. School Admins, Headteachers, and the assigned teacher may finalize; incomplete students are included with their incomplete status preserved. Finalization saves a frozen snapshot and locks assessments and marks for that class and subject. Only a School Admin or Headteacher can choose **Reopen results**; reopening is audited and allows corrections only while the term and academic year remain active. Reopening does not reactivate a completed term or year. Finalized results are internal staff snapshots and are not published to parents.
+The **Term result preview** for the selected class/subject combines eligible assessments by those weights. A student is eligible for an assessment only when currently enrolled in that class on its date. If any eligible assessment mark is missing, the preview shows **Incomplete**—it does not assume zero. Complete averages are rounded half-up to 0.01% and use the configured grade bands when available. The preview recalculates from saved marks until results are finalized. Parent access and result notifications are not enabled.
+
+To finalize, choose **Finalize term results** for the selected class and subject in the active term. School Admins, Headteachers, and the assigned teacher may finalize; incomplete students are included with their incomplete status preserved. Finalization saves a frozen snapshot and locks assessments and marks for that class and subject. Only a School Admin or Headteacher can choose **Reopen results**; reopening is audited and allows corrections only while the term and academic year remain active. Reopening does not reactivate a completed term or year. Finalized results are internal staff snapshots until a parent portal exists.
+
+### Add comments, sign off, and publish finalized results
+
+1. After finalizing a class and subject, open **Comments, sign-off, and publication** on the **Results** page. Choose a student and save a **teacher remark**; School Admins and Headteachers may also add a **moderation comment** and a **headteacher comment**. Comments may be corrected but not emptied, and every save is audit-logged.
+2. A School Admin or Headteacher may then **Sign off results**, optionally with a sign-off note (for example, the moderation meeting and date). Sign-off is blocked until every student in the snapshot has a teacher remark, so no student is published without a comment.
+3. Once signed off, choose **Publish to parents** to mark the snapshot published. **Unpublish** withdraws it again. Reopening finalized results also withdraws the sign-off and publication.
+4. Publication is a readiness flag inside SchoolDesk in this build: no parent portal, email, or SMS delivery exists yet, so nothing is sent or shown to families.
+
+### Print or export a report card
+
+1. Open **Report cards**. School Admins, Headteachers, and assigned Teachers can use it; Bursars and Parents cannot.
+2. Choose a student and a term that has finalized snapshots, then **Load report card**. The card lists every subject the student has a finalized snapshot for — class, marks recorded, weighted average, grade, the teacher remark, moderation and headteacher comments, and whether the snapshot is finalized, signed off, or published — plus the overall average and the term attendance roll-up.
+3. Use **Print report card** for a paper or PDF copy (the app chrome is hidden when printing) or **Download CSV** for a spreadsheet copy. A teacher only sees subjects assigned to them; school leadership sees all subjects in the school.
+4. Both the view and the CSV export are audit-logged and stay inside the school tenant. Report cards are staff documents while the parent portal remains unimplemented.
 
 ### Dashboard
 
@@ -84,15 +106,15 @@ The current console does not bill schools or calculate platform revenue. It does
 
 ## Bursar / accountant
 
-The dashboard is finance-scoped: it shows recorded school-fee totals, outstanding invoices, and recent payments. Use **School fees** to manage fee structures, generate invoices, search balances, and record verified cash/MoMo/bank-transfer payments. It does not show attendance or academic-result information. Payment-provider verification, refunds, reversals, and online checkout are not enabled.
+The dashboard is finance-scoped: it shows recorded school-fee totals, discounts applied, outstanding invoices, and recent payments. Use **School fees** to manage fee structures, generate invoices, apply a discount or waiver with a reason, search balances, record verified cash/MoMo/bank-transfer payments, and reverse a wrongly entered receipt. It does not show attendance or academic-result information. Reversals correct the school's own record — money is never moved by SchoolDesk. Payment-provider verification, provider-backed refunds, and online checkout are not enabled.
 
 ## Teacher
 
-Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and complete equal-weight term average; teachers cannot change the grade scale. Assigned teachers may finalize term results for their class and subject, but only school leadership may reopen finalized results. Report cards and parent sharing are not enabled.
+Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and the complete weighted term average; teachers cannot change the grade scale. Teachers may set or change an assessment weight and finalize term results for their own class and subject, and may add the teacher remark on a finalized snapshot, but only school leadership may moderate or add headteacher comments, sign off, publish, or reopen finalized results. **Report cards** shows the finalized subjects assigned to you for printing or CSV export. Parent sharing is not enabled.
 
 ## Parent / guardian
 
-The parent OTP portal is not enabled. Parent sign-in, linked-child views, published reports, and SMS delivery are planned for later phases.
+The parent OTP portal is not enabled. Parent sign-in, linked-child views, published reports, photographs, and SMS delivery are planned for later phases. A published result snapshot is a flag inside the school workspace only — it does not send or display anything to a family yet.
 
 ## Demo data
 

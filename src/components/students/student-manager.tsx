@@ -8,12 +8,14 @@ import {
   AlertTriangle,
   ArrowRight,
   CalendarDays,
+  Camera,
   CircleCheck,
   GraduationCap,
   LoaderCircle,
   Plus,
   Search,
   ShieldCheck,
+  Trash2,
   UserRound,
   UsersRound,
 } from "lucide-react";
@@ -27,6 +29,7 @@ type StudentData = {
   gender: string;
   status: string;
   enrollments: Array<{ schoolClass: { name: string; stream: string }; academicYear: { name: string } }>;
+  photos?: Array<{ id: string; updatedAt: Date | string }>;
   guardians: Array<{
     id: string;
     relationship: string;
@@ -256,12 +259,16 @@ function StudentCard({ student, busy, mutate }: { student: StudentData; busy: bo
   return (
     <article className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
-        <div className="flex min-w-0 items-start gap-3"><span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-sm font-bold text-blue-700">{student.fullName.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase()}</span><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="truncate text-sm font-bold text-navy-900">{student.fullName}</h3><StatusPill status={student.status} /></div><p className="mt-1 text-[10px] text-slate-500">{student.admissionNumber}{enrollment ? ` · ${enrollment.schoolClass.name}${enrollment.schoolClass.stream ? ` ${enrollment.schoolClass.stream}` : ""} · ${enrollment.academicYear.name}` : " · No current class placement"}</p></div></div>
+        <div className="flex min-w-0 items-start gap-3"><StudentPhoto studentId={student.id} photo={student.photos?.[0]} name={student.fullName} /><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="truncate text-sm font-bold text-navy-900">{student.fullName}</h3><StatusPill status={student.status} /></div><p className="mt-1 text-[10px] text-slate-500">{student.admissionNumber}{enrollment ? ` · ${enrollment.schoolClass.name}${enrollment.schoolClass.stream ? ` ${enrollment.schoolClass.stream}` : ""} · ${enrollment.academicYear.name}` : " · No current class placement"}</p></div></div>
         <div className="shrink-0 text-left sm:text-right"><p className="text-[10px] font-semibold text-slate-500">Primary guardian</p>{primary ? <><p className="mt-0.5 text-xs font-semibold text-slate-700">{primary.parentProfile.membership.user.fullName}</p><p className="mt-0.5 text-[10px] text-slate-500">{primary.parentProfile.membership.user.phoneE164 || "No phone"}</p></> : <p className="mt-1 text-[10px] text-slate-400">Not recorded</p>}</div>
       </div>
       <details className="mt-4 border-t border-slate-100 pt-3">
         <summary className="cursor-pointer list-none text-[11px] font-semibold text-blue-700 hover:text-blue-900">View student details, guardians, and record actions</summary>
         <div className="mt-4 grid gap-5 xl:grid-cols-[0.9fr_1.1fr]">
+          <div>
+            <h4 className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Student photo</h4>
+            <PhotoManager studentId={student.id} photo={student.photos?.[0]} name={student.fullName} busy={busy} />
+          </div>
           <div>
             <h4 className="text-[10px] font-bold uppercase tracking-wide text-slate-400">Linked parent / guardian contacts</h4>
             {student.guardians.length ? <div className="mt-2 space-y-2">{student.guardians.map((guardian) => <div key={guardian.id} className="rounded-lg border border-slate-100 bg-slate-50 p-3"><div className="flex flex-wrap items-center gap-2"><p className="text-xs font-semibold text-slate-800">{guardian.parentProfile.membership.user.fullName}</p>{guardian.isPrimary && <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[9px] font-bold text-teal-700">Primary</span>}</div><p className="mt-1 text-[10px] text-slate-500">{guardian.relationship} · {guardian.parentProfile.membership.user.phoneE164 || "No phone"}</p>{guardian.parentProfile.membership.user.email && <p className="mt-1 break-all text-[10px] text-slate-500">{guardian.parentProfile.membership.user.email}</p>}</div>)}</div> : <p className="mt-2 rounded-lg bg-slate-50 px-3 py-4 text-[11px] text-slate-500">No guardian linked. Add contacts when the student record is created; additional guardian management is not available yet.</p>}
@@ -283,6 +290,98 @@ function StudentCard({ student, busy, mutate }: { student: StudentData; busy: bo
       </details>
     </article>
   );
+}
+
+function PhotoImage({ src, alt, className, size }: { src: string; alt: string; className: string; size: number }) {
+  // An <img> element is deliberate here: the photo is an authenticated, tenant-scoped
+  // binary served by our own route with a private cache header, so next/image adds nothing.
+  // eslint-disable-next-line @next/next/no-img-element
+  return <img src={src} alt={alt} width={size} height={size} className={className} />;
+}
+
+function photoSrc(studentId: string, photo: { updatedAt: Date | string } | undefined) {
+  if (!photo) return null;
+  const stamp = new Date(photo.updatedAt).getTime();
+  return `/api/school/students/${studentId}/photo?v=${Number.isFinite(stamp) ? stamp : 0}`;
+}
+
+function StudentPhoto({ studentId, photo, name }: { studentId: string; photo?: { id: string; updatedAt: Date | string }; name: string }) {
+  const src = photoSrc(studentId, photo);
+  const initials = name.split(/\s+/).map((part) => part[0]).slice(0, 2).join("").toUpperCase();
+  if (!src) return <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-sm font-bold text-blue-700">{initials}</span>;
+  return <PhotoImage src={src} alt={`Photo of ${name}`} size={40} className="h-10 w-10 shrink-0 rounded-xl border border-slate-200 bg-blue-50 object-cover" />;
+}
+
+function PhotoManager({ studentId, photo, name, busy }: { studentId: string; photo?: { id: string; updatedAt: Date | string }; name: string; busy: boolean }) {
+  const router = useRouter();
+  const [file, setFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [message, setMessage] = useState("");
+  const [isError, setIsError] = useState(false);
+  const src = photoSrc(studentId, photo);
+  const pending = uploading || busy;
+
+  async function upload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!file) {
+      setIsError(true);
+      setMessage("Choose a JPEG, PNG, or WebP photo first.");
+      return;
+    }
+    setUploading(true);
+    setMessage("");
+    try {
+      const form = new FormData();
+      form.append("photo", file);
+      const response = await fetch(`/api/school/students/${studentId}/photo`, { method: "PUT", body: form });
+      const result = await response.json().catch(() => ({})) as { message?: string; error?: string };
+      setIsError(!response.ok);
+      setMessage(result.error || result.message || "The photo could not be saved.");
+      if (response.ok) {
+        setFile(null);
+        router.refresh();
+      }
+    } catch {
+      setIsError(true);
+      setMessage("We could not reach the server. Check your connection and try again.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function remove() {
+    if (!window.confirm("Remove this student photo? The file is deleted for everyone; this action is audited.")) return;
+    setUploading(true);
+    setMessage("");
+    try {
+      const response = await fetch(`/api/school/students/${studentId}/photo`, { method: "DELETE" });
+      const result = await response.json().catch(() => ({})) as { message?: string; error?: string };
+      setIsError(!response.ok);
+      setMessage(result.error || result.message || "The photo could not be removed.");
+      if (response.ok) router.refresh();
+    } catch {
+      setIsError(true);
+      setMessage("We could not reach the server. Check your connection and try again.");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  return <div className="mt-2 rounded-lg border border-slate-100 bg-slate-50 p-3">
+    <div className="flex flex-wrap items-center gap-3">
+      {src ? <PhotoImage src={src} alt={`Photo of ${name}`} size={56} className="h-14 w-14 rounded-xl border border-slate-200 bg-white object-cover" /> : <span className="flex h-14 w-14 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-white text-slate-400"><Camera size={18} /></span>}
+      <div className="min-w-0">
+        <p className="text-[10px] leading-5 text-slate-500">Photos are private to this school: leadership and teachers can view them, and only an administrator or headteacher can change them. JPEG, PNG, or WebP up to 2 MB.</p>
+        {photo && <p className="mt-1 text-[10px] text-slate-400">Last updated {new Date(photo.updatedAt).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}</p>}
+      </div>
+    </div>
+    <form onSubmit={upload} className="mt-3 flex flex-wrap items-end gap-2">
+      <div className="min-w-0 flex-1"><label htmlFor={`photo-file-${studentId}`} className="field-label">Photo file</label><input id={`photo-file-${studentId}`} type="file" accept="image/jpeg,image/png,image/webp" disabled={pending} className="field-control min-h-9 py-1.5 text-[10px] file:mr-2 file:rounded-md file:border-0 file:bg-blue-50 file:px-2 file:py-1 file:text-[10px] file:font-semibold file:text-blue-700" onChange={(event) => { setFile(event.target.files?.[0] ?? null); setMessage(""); }} /></div>
+      <button type="submit" disabled={pending || !file} className={buttonClassName("secondary", "min-h-9 px-3 text-[10px]")}>{uploading ? <LoaderCircle size={13} className="animate-spin" /> : <Camera size={13} />} {photo ? "Replace photo" : "Upload photo"}</button>
+      {photo && <button type="button" onClick={remove} disabled={pending} className="inline-flex min-h-9 items-center gap-1.5 rounded-xl border border-rose-200 px-3 text-[10px] font-semibold text-rose-700 hover:bg-rose-50"><Trash2 size={13} /> Remove</button>}
+    </form>
+    {message && <p className={`mt-2 text-[10px] leading-5 ${isError ? "text-rose-700" : "text-teal-800"}`} aria-live="polite">{message}</p>}
+  </div>;
 }
 
 function Metric({ icon: Icon, label, value, tone }: { icon: typeof GraduationCap; label: string; value: string; tone: string }) {

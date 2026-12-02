@@ -2,7 +2,7 @@
 
 import { signOut } from "next-auth/react";
 import { usePathname } from "next/navigation";
-import { Bell, BookOpenCheck, CalendarDays, ClipboardCheck, Home, LogOut, MessageCircleMore, Settings2, UsersRound, Wallet } from "lucide-react";
+import { Bell, BookOpenCheck, CalendarDays, ClipboardCheck, Home, LogOut, MessageCircleMore, ScrollText, Settings2, UsersRound, Wallet } from "lucide-react";
 import { Brand } from "@/components/brand";
 import { buttonClassName } from "@/components/ui/button";
 import type { SchoolRole } from "@/lib/roles";
@@ -14,6 +14,7 @@ const navigation = [
   { label: "School fees", icon: Wallet, href: "/dashboard/fees", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "BURSAR"] as SchoolRole[] },
   { label: "Attendance", icon: ClipboardCheck, href: "/dashboard/attendance", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
   { label: "Results", icon: BookOpenCheck, href: "/dashboard/results", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
+  { label: "Report cards", icon: ScrollText, href: "/dashboard/report-cards", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
   { label: "Staff & classes", icon: BookOpenCheck, href: "#staff", ready: false, adminOnly: false },
   { label: "Messages", icon: MessageCircleMore, href: "#messages", ready: false, adminOnly: false },
   { label: "Calendar", icon: CalendarDays, href: "#calendar", ready: false, adminOnly: false },
@@ -52,7 +53,7 @@ export function AppShell({
 
   return (
     <div className="min-h-screen bg-[#f5f7fb]">
-      <aside className="fixed inset-y-0 left-0 z-30 hidden w-[250px] flex-col border-r border-slate-200 bg-white px-4 py-5 lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-30 hidden w-[250px] flex-col border-r border-slate-200 bg-white px-4 py-5 lg:flex print:hidden">
         <div className="px-2"><Brand /></div>
         <div className="mt-8 rounded-xl bg-slate-50 px-3 py-3">
           <p className="truncate text-sm font-bold text-navy-900">{schoolName}</p>
@@ -76,7 +77,7 @@ export function AppShell({
       </aside>
 
       <div className="lg:pl-[250px]">
-        <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">
+        <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur print:hidden">
           <div className="mx-auto flex h-[68px] max-w-[1500px] items-center justify-between gap-4 px-4 sm:px-7">
             <div className="flex min-w-0 items-center gap-3 lg:hidden"><Brand /><span className="hidden truncate text-sm font-semibold text-slate-500 sm:block">{schoolName}</span></div>
             <div className="hidden min-w-0 items-center gap-3 lg:flex"><p className="text-xs text-slate-400">School workspace</p><span className="text-slate-300">/</span><p className="truncate text-sm font-semibold text-navy-900">{currentPage}</p>{isDemo && <span className="rounded-full bg-amber-50 px-2 py-1 text-[9px] font-bold uppercase tracking-wider text-amber-700">Demo</span>}</div>

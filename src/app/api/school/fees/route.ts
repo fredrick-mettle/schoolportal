@@ -73,12 +73,36 @@ const recordPaymentSchema = z.object({
     issues.addIssue({ code: "custom", path: ["providerReference"], message: "Enter the MoMo or bank transaction reference for this payment." });
   }
 });
+const nonNegativeAmount = z.string().trim().regex(GHS_AMOUNT_PATTERN, "Enter a GHS amount with up to two decimal places.").refine((value) => {
+  try { return parseGhsCents(value) >= 0n; } catch { return false; }
+}, "Amount cannot be negative.");
+const applyDiscountSchema = z.object({
+  action: z.literal("apply-discount"),
+  invoiceId: uuid,
+  discountAmount: nonNegativeAmount,
+  discountReason: z.string().trim().max(300).optional().default(""),
+}).superRefine((payload, issues) => {
+  try {
+    if (parseGhsCents(payload.discountAmount) > 0n && payload.discountReason.length < 2) {
+      issues.addIssue({ code: "custom", path: ["discountReason"], message: "Enter a short reason for the discount, such as a scholarship or fee waiver." });
+    }
+  } catch {
+    // The amount format is reported by the field-level validation above.
+  }
+});
+const reversePaymentSchema = z.object({
+  action: z.literal("reverse-payment"),
+  paymentId: uuid,
+  reason: z.string().trim().min(2).max(300, "Reversal reasons are limited to 300 characters."),
+});
 const payloadSchema = z.discriminatedUnion("action", [
   searchFeesSchema,
   createStructureSchema,
   updateStructureSchema,
   generateInvoicesSchema,
   recordPaymentSchema,
+  applyDiscountSchema,
+  reversePaymentSchema,
 ]);
 
 type PaymentPayload = z.infer<typeof recordPaymentSchema>;
@@ -202,6 +226,8 @@ async function searchInvoices(tx: TransactionClient, schoolId: string, query: st
       id: invoice.id,
       invoiceNumber: invoice.invoiceNumber,
       totalAmount: invoice.totalAmount.toString(),
+      discountAmount: invoice.discountAmount.toString(),
+      discountReason: invoice.discountReason,
       amountPaid: invoice.amountPaid.toString(),
       status: invoice.status,
       dueDate: invoice.dueDate?.toISOString().slice(0, 10) ?? null,
@@ -424,10 +450,12 @@ export async function POST(request: Request) {
             studentId: string;
             status: string;
             totalAmount: string;
+            discountAmount: string;
             amountPaid: string;
           }>>`
             SELECT "id", "studentId", "status"::text AS "status",
-              "totalAmount"::text AS "totalAmount", "amountPaid"::text AS "amountPaid"
+              "totalAmount"::text AS "totalAmount", "discountAmount"::text AS "discountAmount",
+              "amountPaid"::text AS "amountPaid"
             FROM "StudentInvoice"
             WHERE "id" = ${payload.invoiceId}::uuid AND "schoolId" = ${context.schoolId}::uuid
             FOR UPDATE
@@ -438,7 +466,7 @@ export async function POST(request: Request) {
           if (replayAfterLock) return replayAfterLock;
           if (invoice.status === "VOID") throw new FeeActionError(409, "Voided invoices cannot receive payments.");
 
-          const totalCents = parseGhsCents(invoice.totalAmount);
+          const totalCents = parseGhsCents(invoice.totalAmount) - parseGhsCents(invoice.discountAmount);
           const paidCents = parseGhsCents(invoice.amountPaid);
           const balanceCents = totalCents - paidCents;
           if (balanceCents <= 0n) throw new FeeActionError(409, "This invoice is already fully paid.");
@@ -491,6 +519,124 @@ export async function POST(request: Request) {
             replayed: false,
           };
         }
+
+        case "apply-discount": {
+          const discountCents = parseGhsCents(payload.discountAmount);
+          const reason = payload.discountReason.trim() || null;
+          const rows = await tx.$queryRaw<Array<{ id: string; studentId: string; status: string; totalAmount: string; discountAmount: string; amountPaid: string }>>`
+            SELECT "id", "studentId", "status"::text AS "status",
+              "totalAmount"::text AS "totalAmount", "discountAmount"::text AS "discountAmount",
+              "amountPaid"::text AS "amountPaid"
+            FROM "StudentInvoice"
+            WHERE "id" = ${payload.invoiceId}::uuid AND "schoolId" = ${context.schoolId}::uuid
+            FOR UPDATE
+          `;
+          const invoice = rows[0];
+          if (!invoice) throw new FeeActionError(404, "Invoice not found in this school.");
+          if (invoice.status === "VOID") throw new FeeActionError(409, "Voided invoices cannot carry discounts.");
+          const totalCents = parseGhsCents(invoice.totalAmount);
+          const currentDiscountCents = parseGhsCents(invoice.discountAmount);
+          const paidCents = parseGhsCents(invoice.amountPaid);
+          const netCents = totalCents - discountCents;
+          if (discountCents === 0n && currentDiscountCents === 0n) throw new FeeActionError(400, "This invoice has no discount to remove.");
+          if (netCents <= 0n) throw new FeeActionError(400, `A discount must leave at least GH₵0.01 due on the invoice. The billed total is GH₵${ghsCentsToDecimal(totalCents)}.`);
+          if (paidCents > netCents) throw new FeeActionError(409, `Payments of GH₵${ghsCentsToDecimal(paidCents)} already exceed the discounted total of GH₵${ghsCentsToDecimal(netCents)}. Reverse the overpayment first.`);
+          const newStatus = paidCents === netCents ? "PAID" : paidCents > 0n ? "PARTIAL" : "UNPAID";
+          if (discountCents > 0n && !reason) throw new FeeActionError(400, "Enter a short reason for the discount.");
+          await tx.studentInvoice.update({
+            where: { id: invoice.id },
+            data: {
+              discountAmount: new Prisma.Decimal(ghsCentsToDecimal(discountCents)),
+              discountReason: discountCents === 0n ? null : reason,
+              status: newStatus as "PAID" | "PARTIAL" | "UNPAID",
+            },
+          });
+          await writeAudit(tx, context.schoolId, context.userId, "FEE_INVOICE_DISCOUNT_APPLIED", "StudentInvoice", invoice.id, {
+            source: "fee_management",
+            studentId: invoice.studentId,
+            discountAmount: ghsCentsToDecimal(discountCents),
+            amountDue: ghsCentsToDecimal(netCents),
+            status: newStatus,
+          });
+          return {
+            message: discountCents === 0n
+              ? `Discount removed. The student now owes the full billed amount of GH₵${ghsCentsToDecimal(netCents)}.`
+              : `Discount of GH₵${ghsCentsToDecimal(discountCents)} applied. The student now owes GH₵${ghsCentsToDecimal(netCents)}.`,
+            invoiceId: invoice.id,
+            discountAmount: ghsCentsToDecimal(discountCents),
+            amountDue: ghsCentsToDecimal(netCents),
+            outstandingBalance: ghsCentsToDecimal(netCents - paidCents),
+            invoiceStatus: newStatus,
+          };
+        }
+
+        case "reverse-payment": {
+          const paymentRows = await tx.$queryRaw<Array<{ id: string; studentId: string; status: string; amount: string; receiptNumber: string }>>`
+            SELECT "id", "studentId", "status"::text AS "status", "amount"::text AS "amount", "receiptNumber"
+            FROM "FeePayment"
+            WHERE "id" = ${payload.paymentId}::uuid AND "schoolId" = ${context.schoolId}::uuid
+            FOR UPDATE
+          `;
+          const payment = paymentRows[0];
+          if (!payment) throw new FeeActionError(404, "Payment not found in this school.");
+          if (payment.status !== "RECORDED") throw new FeeActionError(409, "This payment has already been reversed.");
+          const allocations = await tx.$queryRaw<Array<{ invoiceId: string; amount: string }>>`
+            SELECT allocation."invoiceId"::text AS "invoiceId", allocation."amount"::text AS "amount"
+            FROM "PaymentAllocation" AS allocation
+            WHERE allocation."schoolId" = ${context.schoolId}::uuid
+              AND allocation."paymentId" = ${payment.id}::uuid
+            ORDER BY allocation."createdAt"
+          `;
+          if (!allocations.length) throw new FeeActionError(409, "This payment has no invoice allocation to reverse.");
+          let reversedCents = 0n;
+          for (const allocation of allocations) {
+            const invoiceRows = await tx.$queryRaw<Array<{ id: string; status: string; totalAmount: string; discountAmount: string; amountPaid: string }>>`
+              SELECT invoice."id", invoice."status"::text AS "status",
+                invoice."totalAmount"::text AS "totalAmount", invoice."discountAmount"::text AS "discountAmount",
+                invoice."amountPaid"::text AS "amountPaid"
+              FROM "StudentInvoice" AS invoice
+              WHERE invoice."id" = ${allocation.invoiceId}::uuid AND invoice."schoolId" = ${context.schoolId}::uuid
+              FOR UPDATE
+            `;
+            const invoice = invoiceRows[0];
+            if (!invoice) throw new FeeActionError(409, "The invoice allocated to this payment is no longer available.");
+            const allocatedCents = parseGhsCents(allocation.amount);
+            const paidCents = parseGhsCents(invoice.amountPaid);
+            const netCents = parseGhsCents(invoice.totalAmount) - parseGhsCents(invoice.discountAmount);
+            if (allocatedCents > paidCents) throw new FeeActionError(409, "The invoice no longer shows this payment as received, so it cannot be reversed.");
+            const newPaidCents = paidCents - allocatedCents;
+            const newStatus = invoice.status === "VOID" ? "VOID" : newPaidCents <= 0n ? "UNPAID" : newPaidCents >= netCents ? "PAID" : "PARTIAL";
+            await tx.studentInvoice.update({
+              where: { id: invoice.id },
+              data: {
+                amountPaid: new Prisma.Decimal(ghsCentsToDecimal(newPaidCents < 0n ? 0n : newPaidCents)),
+                status: newStatus as "PAID" | "PARTIAL" | "UNPAID" | "VOID",
+              },
+            });
+            reversedCents += allocatedCents;
+          }
+          await tx.feePayment.update({
+            where: { id: payment.id },
+            data: {
+              status: "REVERSED",
+              reversedAt: new Date(),
+              reversedByMembershipId: context.membershipId,
+              reversalReason: payload.reason,
+            },
+          });
+          await writeAudit(tx, context.schoolId, context.userId, "FEE_PAYMENT_REVERSED", "FeePayment", payment.id, {
+            source: "fee_management",
+            receiptNumber: payment.receiptNumber,
+            amount: ghsCentsToDecimal(reversedCents),
+            reasonLength: payload.reason.length,
+          });
+          return {
+            message: `Receipt ${payment.receiptNumber} reversed. GH₵${ghsCentsToDecimal(reversedCents)} is outstanding again; refund the payer outside the portal and keep their proof of the reversal.`,
+            paymentId: payment.id,
+            reversedAmount: ghsCentsToDecimal(reversedCents),
+          };
+        }
+
       }
     });
     return NextResponse.json(result, { status: payload.action === "create-fee-structure" ? 201 : 200 });
