@@ -1,0 +1,54 @@
+{
+  "name": "schooldesk",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --hostname 0.0.0.0",
+    "build": "prisma generate && next build",
+    "start": "next start --hostname 0.0.0.0",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
+    "db:seed": "tsx prisma/seed.ts",
+    "db:studio": "prisma studio"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "bcryptjs": "^3.0.2",
+    "clsx": "^2.1.1",
+    "dotenv": "^16.6.1",
+    "lucide-react": "^0.468.0",
+    "next": "16.4.6",
+    "next-auth": "5.0.0-beta.32",
+    "pg": "^8.16.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "recharts": "^3.11.3",
+    "tailwind-merge": "^3.0.2",
+    "zod": "^4.1.5"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/pg": "^8.16.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.1.7",
+    "autoprefixer": "^10.4.21",
+    "eslint": "9.39.5",
+    "eslint-config-next": "16.4.6",
+    "postcss": "^8.5.34",
+    "prisma": "7.10.1",
+    "tailwindcss": "3.4.19",
+    "tsx": "^4.20.3",
+    "typescript": "^5.8.3",
+    "vitest": "5.1.2",
+    "@electric-sql/pglite": "0.6.1"
+  },
+  "overrides": {
+    "effect": "3.22.5"
+  }
+}

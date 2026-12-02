@@ -1,0 +1,48 @@
+import type { Metadata } from "next";
+import { AppShell } from "@/components/dashboard/app-shell";
+import { SchoolSetup } from "@/components/setup/school-setup";
+import { auth } from "@/lib/auth";
+import { requireActiveSchoolContext } from "@/lib/auth/context";
+import { withTenantContext } from "@/lib/tenancy/context";
+
+export const metadata: Metadata = { title: "School setup" };
+
+export default async function SchoolSetupPage() {
+  const context = await requireActiveSchoolContext(["SCHOOL_ADMIN", "HEADTEACHER"]);
+  const session = await auth();
+  const data = await withTenantContext(context.schoolId, async (tx) => {
+    const [school, settings, academicYears, classes, subjects, teachers, assignments] = await Promise.all([
+      tx.school.findUnique({ where: { id: context.schoolId }, select: { name: true } }),
+      tx.schoolSettings.findUnique({ where: { schoolId: context.schoolId }, select: { address: true, phone: true, motto: true, headteacherName: true } }),
+      tx.academicYear.findMany({
+        where: { schoolId: context.schoolId },
+        orderBy: { startsOn: "desc" },
+        include: { terms: { orderBy: { termNumber: "asc" } } },
+      }),
+      tx.schoolClass.findMany({ where: { schoolId: context.schoolId }, orderBy: [{ level: "asc" }, { name: "asc" }, { stream: "asc" }] }),
+      tx.subject.findMany({ where: { schoolId: context.schoolId }, orderBy: { name: "asc" } }),
+      tx.teacherProfile.findMany({
+        where: { schoolId: context.schoolId },
+        orderBy: { createdAt: "asc" },
+        include: { membership: { include: { user: { select: { id: true, fullName: true, email: true, phoneE164: true, status: true } } } } },
+      }),
+      tx.classSubjectAssignment.findMany({
+        where: { schoolId: context.schoolId },
+        orderBy: { createdAt: "desc" },
+        include: {
+          schoolClass: { select: { name: true, stream: true } },
+          subject: { select: { name: true } },
+          teacherProfile: { include: { membership: { include: { user: { select: { fullName: true } } } } } },
+          academicYear: { select: { name: true, status: true } },
+        },
+      }),
+    ]);
+    return { school, settings, academicYears, classes, subjects, teachers, assignments };
+  });
+
+  return (
+    <AppShell schoolName={context.schoolName} isDemo={context.isDemo} userName={session?.user?.name || "School user"} roles={context.roles}>
+      <SchoolSetup data={data} />
+    </AppShell>
+  );
+}
