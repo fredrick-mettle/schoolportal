@@ -1,4 +1,4 @@
-# Deployment notes — Phases 1–8
+# Deployment notes — Phases 1–9
 
 ## Local development
 
@@ -11,7 +11,7 @@ Requirements: Node.js 20.19+ (Node 22 recommended), npm, and PostgreSQL 14+.
 5. Run `npm install`, `npm run db:generate`, `npm run db:migrate`, then `npm run dev`.
 6. To seed a development Super Admin and clearly labeled demo school, configure the seed variables in `.env.example`, set `ALLOW_DEMO_SEED=true` only locally, and run `npm run db:seed`.
 
-Phases 2–8 add no provider credentials or new environment variables; fees, attendance, raw assessment marks, assessment CSV exports, and school-configured individual assessment grades are available to authorized school staff. `npm run build` invokes Prisma Client generation before the Next.js build. Do not commit `.env`, credentials, database exports, or backups. Never set `ALLOW_DEMO_SEED=true` in production.
+Phases 2–9 add no provider credentials or new environment variables; fees, attendance, raw assessment marks, assessment CSV exports, school-configured individual assessment grades, and draft term-result previews are available to authorized school staff. `npm run build` invokes Prisma Client generation before the Next.js build. Do not commit `.env`, credentials, database exports, or backups. Never set `ALLOW_DEMO_SEED=true` in production.
 
 ## Runtime database role and RLS
 
@@ -40,7 +40,7 @@ The current app does not have external SMS, WhatsApp, payment, queue, or private
 
 ## Migration history warning
 
-The migration history includes partial unique indexes for one active academic year and term per school and one primary guardian per student, staff first-login password-change support, the tenant-scoped school-update RLS policy, and Phase 4 financial amount/status check constraints. The Phase 1 core migration already creates `AttendanceRecord` with same-school foreign keys and indexes and includes it in the tenant RLS policy, so Phase 5 required no additional attendance schema migration. Phase 6 adds `Assessment` and `AssessmentScore` through its own migration, including tenant RLS, same-school foreign keys, and database enforcement of score maxima. Phase 8 adds school-year `GradeBand` rows with tenant RLS, same-school academic-year foreign keys, threshold checks, and uniqueness constraints. No real PostgreSQL database is configured for this repository; all migrations and RLS constraints have been exercised in PGlite only. Before production, apply every pending migration through Prisma's normal deployment workflow and verify it on the chosen provider. If an older version of the core migration has already been applied to a real database, **do not edit or replay that applied migration**. Preserve its recorded history, create appropriate follow-up migrations for any missing Phase 2/3 schema changes, and apply the Phase 4 fee-check, Phase 6 assessment, and Phase 8 grade-band migrations as separate migrations.
+The migration history includes partial unique indexes for one active academic year and term per school and one primary guardian per student, staff first-login password-change support, the tenant-scoped school-update RLS policy, and Phase 4 financial amount/status check constraints. The Phase 1 core migration already creates `AttendanceRecord` with same-school foreign keys and indexes and includes it in the tenant RLS policy, so Phase 5 required no additional attendance schema migration. Phase 6 adds `Assessment` and `AssessmentScore` through its own migration, including tenant RLS, same-school foreign keys, and database enforcement of score maxima. Phase 8 adds school-year `GradeBand` rows with tenant RLS, same-school academic-year foreign keys, threshold checks, and uniqueness constraints. Phase 9 adds no database migration; term previews are computed from existing assessments, enrollments, marks, and grade bands. No real PostgreSQL database is configured for this repository; all migrations and RLS constraints have been exercised in PGlite only. Before production, apply every pending migration through Prisma's normal deployment workflow and verify it on the chosen provider. If an older version of the core migration has already been applied to a real database, **do not edit or replay that applied migration**. Preserve its recorded history, create appropriate follow-up migrations for any missing Phase 2/3 schema changes, and apply the Phase 4 fee-check, Phase 6 assessment, and Phase 8 grade-band migrations as separate migrations.
 
 ## Current sandbox limitation
 

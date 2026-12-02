@@ -188,6 +188,70 @@ describe("PostgreSQL tenant isolation policies", () => {
     }
   });
 
+  it("builds term-result assessment rows only for students enrolled on each assessment date", async () => {
+    const db = await createMigratedDatabase();
+    try {
+      await db.exec(`
+        INSERT INTO "AcademicYear" ("id", "schoolId", "name", "startsOn", "endsOn", "status", "createdAt")
+        VALUES ('81818181-8181-4181-8181-818181818181', '${schoolOne}', '2026/2027', '2026-09-01', '2027-07-31', 'ACTIVE', now());
+        INSERT INTO "Term" ("id", "schoolId", "academicYearId", "termNumber", "name", "startsOn", "endsOn", "status", "createdAt")
+        VALUES ('82828282-8282-4282-8282-828282828282', '${schoolOne}', '81818181-8181-4181-8181-818181818181', 1, 'Term 1', '2026-09-01', '2026-12-18', 'ACTIVE', now());
+        INSERT INTO "Subject" ("id", "schoolId", "name", "isActive", "createdAt")
+        VALUES ('83838383-8383-4383-8383-838383838383', '${schoolOne}', 'Mathematics', true, now());
+        INSERT INTO "Student" ("id", "schoolId", "admissionNumber", "fullName", "createdAt", "updatedAt") VALUES
+          ('84848484-8484-4484-8484-848484848484', '${schoolOne}', 'TERM-001', 'Earlier Enrolment', now(), now()),
+          ('85858585-8585-4585-8585-858585858585', '${schoolOne}', 'TERM-002', 'Later Enrolment', now(), now()),
+          ('91919191-9191-4191-8191-919191919191', '${schoolOne}', 'TERM-003', 'Ended Enrolment', now(), now());
+        INSERT INTO "StudentEnrollment" ("id", "schoolId", "studentId", "classId", "academicYearId", "status", "startsOn", "endsOn", "isCurrent", "createdAt") VALUES
+          ('86868686-8686-4686-8686-868686868686', '${schoolOne}', '84848484-8484-4484-8484-848484848484', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', '81818181-8181-4181-8181-818181818181', 'ACTIVE', '2026-09-01', NULL, true, now()),
+          ('87878787-8787-4787-8787-878787878787', '${schoolOne}', '85858585-8585-4585-8585-858585858585', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', '81818181-8181-4181-8181-818181818181', 'ACTIVE', '2026-10-01', NULL, true, now()),
+          ('92929292-9292-4292-8292-929292929292', '${schoolOne}', '91919191-9191-4191-8191-919191919191', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', '81818181-8181-4181-8181-818181818181', 'ACTIVE', '2026-09-01', '2026-09-30', true, now());
+        INSERT INTO "Assessment" ("id", "schoolId", "classId", "subjectId", "termId", "title", "assessmentDate", "maxScore", "createdByMembershipId", "createdAt", "updatedAt") VALUES
+          ('88888888-8888-4888-8888-888888888888', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', '83838383-8383-4383-8383-838383838383', '82828282-8282-4282-8282-828282828282', 'Quiz 1', '2026-09-15', '20.00', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now()),
+          ('89898989-8989-4989-8989-898989898989', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', '83838383-8383-4383-8383-838383838383', '82828282-8282-4282-8282-828282828282', 'Quiz 2', '2026-09-30', '15.00', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now()),
+          ('93939393-9393-4393-8393-939393939393', '${schoolOne}', 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1', '83838383-8383-4383-8383-838383838383', '82828282-8282-4282-8282-828282828282', 'Quiz 3', '2026-10-15', '10.00', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+        INSERT INTO "AssessmentScore" ("id", "schoolId", "assessmentId", "studentId", "score", "recordedByMembershipId", "createdAt", "updatedAt")
+          VALUES ('90909090-9090-4090-8090-909090909090', '${schoolOne}', '88888888-8888-4888-8888-888888888888', '84848484-8484-4484-8484-848484848484', '15.00', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1', now(), now());
+      `);
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      const rows = await db.query<{ admissionNumber: string; maximum: string; score: string | null }>(`
+        SELECT student."admissionNumber", assessment."maxScore"::text AS "maximum", score."score"::text AS "score"
+        FROM "Assessment" AS assessment
+        JOIN "StudentEnrollment" AS enrollment
+          ON enrollment."schoolId" = assessment."schoolId"
+          AND enrollment."classId" = assessment."classId"
+          AND enrollment."academicYearId" = '81818181-8181-4181-8181-818181818181'
+          AND enrollment."status" = 'ACTIVE'
+          AND enrollment."isCurrent" = true
+          AND enrollment."startsOn" <= assessment."assessmentDate"
+          AND (enrollment."endsOn" IS NULL OR enrollment."endsOn" >= assessment."assessmentDate")
+        JOIN "Student" AS student
+          ON student."id" = enrollment."studentId" AND student."schoolId" = enrollment."schoolId"
+        LEFT JOIN "AssessmentScore" AS score
+          ON score."schoolId" = assessment."schoolId"
+          AND score."assessmentId" = assessment."id"
+          AND score."studentId" = student."id"
+        WHERE assessment."schoolId" = '${schoolOne}'
+          AND assessment."classId" = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc1'
+          AND assessment."subjectId" = '83838383-8383-4383-8383-838383838383'
+          AND assessment."termId" = '82828282-8282-4282-8282-828282828282'
+          AND student."status" = 'ACTIVE'
+        ORDER BY student."admissionNumber", assessment."assessmentDate"
+      `);
+      expect(rows.rows).toEqual([
+        { admissionNumber: "TERM-001", maximum: "20.00", score: "15.00" },
+        { admissionNumber: "TERM-001", maximum: "15.00", score: null },
+        { admissionNumber: "TERM-001", maximum: "10.00", score: null },
+        { admissionNumber: "TERM-002", maximum: "10.00", score: null },
+        { admissionNumber: "TERM-003", maximum: "20.00", score: null },
+        { admissionNumber: "TERM-003", maximum: "15.00", score: null },
+      ]);
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
   it("isolates grade bands by tenant and enforces unique percentage thresholds", async () => {
     const db = await createMigratedDatabase();
     try {

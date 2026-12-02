@@ -1,5 +1,6 @@
 import type { SchoolRole } from "@/lib/roles";
 import { accraDateKey } from "@/lib/format";
+import { calculateEqualWeightTermResult } from "@/lib/grading";
 import { withTenantContext } from "@/lib/tenancy/context";
 
 type ActiveYearRow = {
@@ -42,6 +43,27 @@ type RosterRow = {
   fullName: string;
   admissionNumber: string;
   score: string | null;
+};
+
+type TermScoreRow = {
+  studentId: string;
+  fullName: string;
+  admissionNumber: string;
+  maximum: string;
+  score: string | null;
+};
+
+type TermResultRow = {
+  studentId: string;
+  fullName: string;
+  admissionNumber: string;
+  assessmentCount: number;
+  completedCount: number;
+  missingCount: number;
+  averageBasisPoints: number | null;
+  averagePercentage: string | null;
+  gradeLabel: string | null;
+  status: "COMPLETE" | "INCOMPLETE";
 };
 
 export async function getResultsWorkspace({
@@ -146,8 +168,9 @@ export async function getResultsWorkspace({
       ?? courses[0]
       ?? null;
     let assessments: AssessmentRow[] = [];
+    let tooManyAssessments = false;
     if (activeTerm && selectedCourse) {
-      assessments = await tx.$queryRaw<AssessmentRow[]>`
+      const assessmentRows = await tx.$queryRaw<AssessmentRow[]>`
         SELECT
           assessment."id",
           assessment."title",
@@ -163,8 +186,10 @@ export async function getResultsWorkspace({
           AND assessment."termId" = ${activeTerm.id}::uuid
         GROUP BY assessment."id"
         ORDER BY assessment."assessmentDate" DESC, assessment."createdAt" DESC
-        LIMIT 100
+        LIMIT 101
       `;
+      tooManyAssessments = assessmentRows.length > 100;
+      assessments = assessmentRows.slice(0, 100);
     }
     const selectedAssessment = assessments.find((assessment) => assessment.id === requestedAssessmentId) ?? null;
     let students: Array<{ id: string; fullName: string; admissionNumber: string; score: string }> = [];
@@ -205,6 +230,77 @@ export async function getResultsWorkspace({
       }
     }
 
+    let termResults: TermResultRow[] = [];
+    let termResultsMessage: string | null = null;
+    if (activeTerm && selectedCourse) {
+      if (tooManyAssessments) {
+        termResultsMessage = "Term results are unavailable because this course has more than 100 assessments in the active term.";
+      } else if (!assessments.length) {
+        termResultsMessage = "No assessments have been created for this class and subject in the active term.";
+      } else {
+        const termScoreRows = await tx.$queryRaw<TermScoreRow[]>`
+          SELECT
+            student."id" AS "studentId",
+            student."fullName",
+            student."admissionNumber",
+            assessment."maxScore"::text AS "maximum",
+            score."score"::text AS "score"
+          FROM "Assessment" AS assessment
+          JOIN "StudentEnrollment" AS enrollment
+            ON enrollment."schoolId" = assessment."schoolId"
+            AND enrollment."classId" = assessment."classId"
+            AND enrollment."academicYearId" = ${activeTerm.academicYearId}::uuid
+            AND enrollment."status" = 'ACTIVE'
+            AND enrollment."isCurrent" = true
+            AND enrollment."startsOn" <= assessment."assessmentDate"
+            AND (enrollment."endsOn" IS NULL OR enrollment."endsOn" >= assessment."assessmentDate")
+          JOIN "Student" AS student
+            ON student."id" = enrollment."studentId" AND student."schoolId" = enrollment."schoolId"
+          LEFT JOIN "AssessmentScore" AS score
+            ON score."schoolId" = assessment."schoolId"
+            AND score."assessmentId" = assessment."id"
+            AND score."studentId" = student."id"
+          WHERE assessment."schoolId" = ${schoolId}::uuid
+            AND assessment."classId" = ${selectedCourse.classId}::uuid
+            AND assessment."subjectId" = ${selectedCourse.subjectId}::uuid
+            AND assessment."termId" = ${activeTerm.id}::uuid
+            AND student."status" = 'ACTIVE'
+          ORDER BY student."fullName", student."admissionNumber", assessment."assessmentDate", assessment."createdAt"
+          LIMIT 50001
+        `;
+        if (termScoreRows.length > 50_000) {
+          termResultsMessage = "Term results are unavailable because this course exceeds the 500-student and 100-assessment calculation limit.";
+        } else {
+          const groupedRows = new Map<string, { fullName: string; admissionNumber: string; marks: Array<{ score: string | null; maximum: string }> }>();
+          for (const row of termScoreRows) {
+            const group = groupedRows.get(row.studentId);
+            if (group) group.marks.push({ score: row.score, maximum: row.maximum });
+            else groupedRows.set(row.studentId, {
+              fullName: row.fullName,
+              admissionNumber: row.admissionNumber,
+              marks: [{ score: row.score, maximum: row.maximum }],
+            });
+          }
+          if (groupedRows.size > 500) {
+            termResultsMessage = "Term results are unavailable because more than 500 students are eligible in this course.";
+          } else if (!groupedRows.size) {
+            termResultsMessage = "No active students are enrolled in this course on any assessment date.";
+          } else {
+            termResults = [...groupedRows.entries()].map(([studentId, group]) => {
+              const result = calculateEqualWeightTermResult(group.marks, gradeBands);
+              if (!result) throw new Error("An eligible term-result row must contain at least one assessment.");
+              return {
+                studentId,
+                fullName: group.fullName,
+                admissionNumber: group.admissionNumber,
+                ...result,
+              };
+            });
+          }
+        }
+      }
+    }
+
     let workspaceMessage: string | null = null;
     if (!activeTerm) workspaceMessage = "Create and activate an academic year and term before entering assessment marks.";
     else if (!courses.length) workspaceMessage = "No active class and subject assignments are available for this academic year. Complete teacher assignments in school setup first.";
@@ -220,8 +316,11 @@ export async function getResultsWorkspace({
       selectedClassId: selectedCourse?.classId ?? "",
       selectedSubjectId: selectedCourse?.subjectId ?? "",
       assessments,
+      tooManyAssessments,
       selectedAssessment,
       students,
+      termResults,
+      termResultsMessage,
       defaultAssessmentDate,
       tooManyStudents,
       workspaceMessage,

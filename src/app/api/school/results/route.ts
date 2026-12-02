@@ -244,7 +244,7 @@ export async function POST(request: Request) {
           source: "assessment_grade_scale",
           bandCount: normalizedBands.length,
         });
-        return { message: `Grade scale saved for ${activeYear.name}. It is applied to individual assessment marks only.` };
+        return { message: `Grade scale saved for ${activeYear.name}. It is applied to individual assessment marks and complete term-result previews.` };
       }
 
       if (payload.action === "create-assessment") {

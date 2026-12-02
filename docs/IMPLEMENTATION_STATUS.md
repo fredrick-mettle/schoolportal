@@ -87,7 +87,7 @@ Historical attendance entry outside the lock window, lock overrides, attendance 
 
 **Not included in this phase**
 
-Per-assessment grade bands and mark-to-grade calculation are added in Phase 8. Weighted term averages, teacher comments, headteacher sign-off, assessment moderation, final term-result calculation, report-card generation, result publication, parent access, and messaging remain unimplemented. No grading policy is assumed; schools define their own grade labels and thresholds.
+Per-assessment grade bands and mark-to-grade calculation are added in Phase 8. Phase 9 adds a non-persisted equal-weight term-result preview. Configurable assessment weights, finalized term-result records, teacher comments, headteacher sign-off, assessment moderation, report-card generation, result publication, parent access, and messaging remain unimplemented. No grading scale is assumed; schools define their own grade labels and thresholds.
 
 Raw assessment export boundaries and the CSV contents are documented under Phase 7.
 
@@ -114,18 +114,30 @@ Cross-assessment/term-wide exports, aggregate grades/averages, report cards, or 
 
 **Not included in this phase**
 
-Weighted or term-wide averages, assessment weighting/categories, term-result calculation, teacher comments, moderation, headteacher sign-off, report cards, result publication, parent access, and messaging are not implemented. The CSV export remains a raw-mark export, not a grade/results export.
+Term-result preview behavior is added in Phase 9. Configurable assessment weighting, result persistence/finalization, teacher comments, moderation, headteacher sign-off, report cards, result publication, parent access, and messaging are not implemented. The CSV export remains a raw-mark export, not a grade/results export.
 
-## Verification performed for Phases 1–8
+## Phase 9 — Equal-weight term-result preview
 
-- `npm run typecheck` — passed.
+**Built**
+
+- For the selected class/subject in the active term, school leadership and assigned Teachers can view a draft result for each currently active student eligible for at least one assessment date.
+- Each eligible assessment contributes equally after its raw score is normalized to a percentage rounded half-up to 0.01%. The average of those percentage points is also rounded half-up to 0.01%; the active academic year's configured grade bands label a complete average when available.
+- Assessments for which a student was not enrolled on the assessment date are excluded. If any eligible assessment has no saved score, the student's term preview is **Incomplete**; missing marks are not silently treated as zero. A complete preview requires a mark for every eligible assessment.
+- Previews are recalculated from saved raw marks but are not stored, finalized, exported, or published. Mark corrections affect the preview after saving. Results access follows the existing School Admin, Headteacher, and assigned Teacher authorization and tenant context.
+- Calculation is capped at 100 assessments and 500 eligible students per course/term; it is disabled rather than returning a partial result above those limits. This phase adds no database migration.
+
+**Not included in this phase**
+
+Configurable assessment weights/categories, persisted or finalized term results, marks for excused/absent students, class rankings, report cards, review/sign-off, parent access, result publication, and notifications are not implemented.
+
+## Verification performed for the current Phase 9 tree
+
+- `npm run test` — passed: 8 test files, 60 tests. The PGlite integration suite applies all migrations and covers tenant reads/writes, student, fee-structure, attendance, assessment-score and grade-band isolation, financial amount/status constraints, assessment maximum-score enforcement, grade-band threshold uniqueness/ranges, date-based term-result eligibility, authentication lookup scoping, password-change flag persistence, platform context, active-year/term constraints, and the one-primary-guardian constraint. Unit tests cover attendance date-lock rules, exact money arithmetic, assessment mark parsing, school-configured assessment and equal-weight term-grade arithmetic including incomplete marks and rounding, and spreadsheet-safe CSV output.
 - `npm run lint` — passed.
-- `npm run test` — passed: 8 test files, 54 tests. The PGlite integration suite applies all migrations and covers tenant reads/writes, student, fee-structure, attendance, assessment-score and grade-band isolation, financial amount/status constraints, assessment maximum-score enforcement, grade-band threshold uniqueness/ranges, authentication lookup scoping, password-change flag persistence, platform context, active-year/term constraints, and the one-primary-guardian constraint. Unit tests cover attendance date-lock rules, exact money arithmetic, assessment mark parsing, school-configured grade arithmetic, and spreadsheet-safe CSV output.
-- `npm audit --audit-level=high` — passed; 0 vulnerabilities.
-- `npx next build` — passed for the current tree, including `/dashboard/setup`, `/dashboard/students`, `/dashboard/fees`, `/dashboard/attendance`, `/dashboard/results`, `/api/school/results/export`, `/api/school/results`, `/account/password`, and their APIs.
-- Prisma schema validation with the bundled schema WASM package — passed. Standard Prisma engine-backed generation/migration commands remain dependent on access to Prisma's engine host.
-- A real PostgreSQL instance is not configured in this workspace; the seed has not been run. PGlite verifies migration/RLS behavior in an embedded PostgreSQL-compatible test environment, but does not replace deployment-provider testing. The normal `npm run build` (which invokes `prisma generate`) still needs the Prisma engine host.
+- `git diff --check` — passed.
+- `npm run typecheck` — blocked by the absent generated Prisma Client, which causes downstream missing-client/type errors. `npm run db:generate` and `npm run build` — both stopped before Next.js compilation because Prisma could not download its schema engine from `binaries.prisma.sh` in this environment. The Phase 1–8 baseline had previously passed these checks before the Phase 9 changes.
+- Phase 9 adds no database migration. A real PostgreSQL instance is not configured in this workspace; PGlite verifies migration/RLS behavior in an embedded PostgreSQL-compatible test environment but does not replace deployment-provider testing.
 
 ## Not yet implemented
 
-Guardian editing/import, attendance reports/exports and alerts, weighted term averages and final term results, teacher comments, moderation and headteacher sign-off, report cards and result publication, announcements and outbound messaging, parent OTP portal, online payment integrations, payment corrections/refunds/reversals, discounts/scholarships, finance exports, subscriptions, Super Admin billing, private student file uploads, production backup automation, and full deployment hardening remain future phases. Buttons and navigation do not claim these workflows are live.
+Guardian editing/import, attendance reports/exports and alerts, configurable assessment weighting and finalized term results, teacher comments, moderation and headteacher sign-off, report cards and result publication, announcements and outbound messaging, parent OTP portal, online payment integrations, payment corrections/refunds/reversals, discounts/scholarships, finance exports, subscriptions, Super Admin billing, private student file uploads, production backup automation, and full deployment hardening remain future phases. Buttons and navigation do not claim these workflows are live.
