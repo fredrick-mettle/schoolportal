@@ -1,6 +1,7 @@
 import { readFile, readdir } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
+import { normalizeGhanaPhone } from "@/lib/phone";
 import { buildDemoSeed, type DemoSeedExpectations } from "../../scripts/demo/generate-seed";
 
 /**
@@ -316,5 +317,41 @@ describe("demo preview seed", () => {
     expect(sql).toContain(DEMO_PASSWORD_HASH);
     expect(sql).not.toContain("--hash");
     expect(() => buildDemoSeed({ passwordHash: "" })).toThrow(/bcrypt digest/);
+  }, 30_000);
+
+  it("seeds phone numbers the application's own validator already accepts", async () => {
+    // `normalizeGhanaPhone` runs before every write on the school-setup, staff, and
+    // guardian routes, so a stored number that is not already canonical in E.164
+    // makes an untouched form reject the value the form displayed. Row counts can
+    // never show that; the demo would just look broken.
+    const phones = await db.query<{ label: string; value: string }>(`
+      SELECT 'user' AS label, "phoneE164" AS value FROM "User" WHERE "phoneE164" IS NOT NULL
+      UNION ALL SELECT 'school', "phone" FROM "SchoolSettings" WHERE "phone" IS NOT NULL
+      ORDER BY 1, 2`);
+    // Every account carries a phone (the guardian lookup depends on it), plus the
+    // school's own contact line. `ParentProfile` deliberately has no phone column:
+    // a guardian's number belongs to the user, so one edit keeps both in step.
+    expect(phones.rows.length).toBe(expected.users + 1);
+    for (const row of phones.rows) {
+      expect(`${row.label} ${row.value}`).toBe(`${row.label} ${normalizeGhanaPhone(row.value)}`);
+    }
+  }, 30_000);
+
+  it("keeps the credentials and the platform role the handover promises", async () => {
+    // Four staff accounts share the one digest the operator passed in; the 25
+    // guardian contacts are invited users with no password, because there is no
+    // parent portal to sign in to yet. And the platform sign-in is only a platform
+    // sign-in while `PlatformRoleAssignment` carries a row.
+    const credentials = await db.query<{ n: string }>(`
+      SELECT count(*)::text AS n FROM "User"
+      WHERE "email" IS NOT NULL AND "passwordHash" = '${DEMO_PASSWORD_HASH}'`);
+    expect(Number(credentials.rows[0]?.n)).toBe(4);
+    const invited = await db.query<{ n: string }>(`
+      SELECT count(*)::text AS n FROM "User" WHERE "email" IS NULL AND "passwordHash" IS NULL`);
+    expect(Number(invited.rows[0]?.n)).toBe(expected.users - 4);
+    const platform = await db.query<{ email: string; role: string }>(`
+      SELECT u."email" AS email, p."role" AS role FROM "PlatformRoleAssignment" p
+      JOIN "User" u ON u."id" = p."userId" ORDER BY u."email"`);
+    expect(platform.rows).toEqual([{ email: "platform@akosua-demo.test", role: "SUPER_ADMIN" }]);
   }, 30_000);
 });

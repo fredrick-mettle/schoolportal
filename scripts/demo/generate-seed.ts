@@ -31,7 +31,8 @@ import { writeFile } from "node:fs/promises";
 type ClassIndex = 1 | 2;
 type PupilIndex = number;
 
-const SCHOOL_SLUG = "akosua-demo";
+/** Exported so `apply-seed.ts` can gate on the same value the seed guard uses. */
+export const SCHOOL_SLUG = "akosua-demo";
 const SCHOOL_NAME = "Akosua Model Basic School (demo)";
 /** Every primary key lives in this block, so the whole dataset can be found and
  *  removed as one set. */
@@ -276,6 +277,11 @@ type Contact = {
   phone: string;
 };
 
+/** Ghana mobile numbers are nine digits after the +233 country code, so a stored
+ *  number is twelve digits in total — which is exactly what `normalizeGhanaPhone`
+ *  in `src/lib/phone.ts` accepts and returns. Seeding anything longer makes the
+ *  school-setup and staff forms reject a value they themselves displayed. */
+
 /** Flattened guardian contacts. Each owns its own invited user, membership,
  *  PARENT role, parent profile, and link, because a parent profile is unique per
  *  membership and school. */
@@ -368,7 +374,52 @@ const RECEIPTS: Receipt[] = (() => {
   }));
 })();
 
-export type DemoSeedExpectations = Record<string, number | string>;
+/**
+ * What a run of this generator promises, with the money fields typed as text
+ * because they are `numeric(12,2)` printed to two decimals. `apply-seed.ts`
+ * compares a live census against exactly these keys, so adding a field here
+ * without measuring it there fails the type check rather than a preview.
+ */
+export type DemoSeedExpectations = {
+  schools: number;
+  users: number;
+  memberships: number;
+  membershipRoles: number;
+  parentProfiles: number;
+  students: number;
+  enrollments: number;
+  guardianLinks: number;
+  pupilsWithConsent: number;
+  pupilsWithoutConsent: number;
+  pupilsWithoutPrimaryGuardian: number;
+  attendanceRows: number;
+  markedPupils: number;
+  absentDays: number;
+  lateDays: number;
+  excusedDays: number;
+  presentDays: number;
+  invoices: number;
+  paidInvoices: number;
+  partialInvoices: number;
+  unpaidInvoices: number;
+  discountedInvoices: number;
+  invoiceLineItems: number;
+  receipts: number;
+  reversedReceipts: number;
+  reversedReceiptNumber: string;
+  allocations: number;
+  feeStructures: number;
+  feeStructureItems: number;
+  teacherProfiles: number;
+  classSubjectAssignments: number;
+  terms: number;
+  classes: number;
+  subjects: number;
+  billed: string;
+  waived: string;
+  collected: string;
+  outstanding: string;
+};
 export type GeneratedSeed = { sql: string; expected: DemoSeedExpectations };
 
 function dayCount(status: string): number {
@@ -485,7 +536,7 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
       "id", "schoolId", "address", "phone", "motto", "headteacherName", "attendanceLockDays",
       "absenceAlertsEnabled", "absenceAlertDays", "onlinePaymentsEnabled", "createdAt", "updatedAt",
     ], [
-      `  (${lit(SETTINGS)}, ${lit(SCHOOL)}, 'Adenta Housing Down, Accra', '+2333029900114',`
+      `  (${lit(SETTINGS)}, ${lit(SCHOOL)}, 'Adenta Housing Down, Accra', '+233302990011',`
       + ` 'Knowledge and Integrity', 'Mrs Eleanor Addo', 3, true, 3, false,`
       + ` ${ts("2026-08-17 09:00:00")}, ${ts("2026-08-17 09:00:00")})`,
     ]),
@@ -529,10 +580,10 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
       "id", "fullName", "email", "phoneE164", "passwordHash", "mustChangePassword", "status",
       "createdAt", "updatedAt",
     ], [
-      [STAFF.head, "Mrs Eleanor Addo", "head", "+2332010000001"],
-      [STAFF.teacher, "Mr Jonas Cudjoe", "teacher", "+2332010000002"],
-      [STAFF.bursar, "Mrs Gifty Amoah", "bursar", "+2332010000003"],
-      [STAFF.platform, "Platform Administrator", "platform", "+2332010000004"],
+      [STAFF.head, "Mrs Eleanor Addo", "head", "+233201000001"],
+      [STAFF.teacher, "Mr Jonas Cudjoe", "teacher", "+233201000002"],
+      [STAFF.bursar, "Mrs Gifty Amoah", "bursar", "+233201000003"],
+      [STAFF.platform, "Platform Administrator", "platform", "+233201000004"],
     ].map(([userId, fullName, localPart, phone], index) =>
       `  (${lit(userId)}, ${lit(fullName)}, ${lit(`${localPart}@${SCHOOL_SLUG}.test`)}, ${lit(phone)},`
       + ` ${lit(passwordHash)}, false, ${enumLit("ACTIVE", "UserStatus")},`
@@ -739,9 +790,7 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
     "",
   ].join("\n");
 
-  return {
-    sql,
-    expected: {
+  const expected: DemoSeedExpectations = {
       schools: 1,
       users: 4 + CONTACTS.length,
       memberships: 3 + CONTACTS.length,
@@ -780,8 +829,8 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
       waived: totals.waived.toFixed(2),
       collected: totals.collected.toFixed(2),
       outstanding: (totals.billed - totals.waived - totals.collected).toFixed(2),
-    },
   };
+  return { sql, expected };
 }
 
 /** CLI entry point: `npm run demo:seed:sql [-- --hash <digest>] [-o <file>]`. */
