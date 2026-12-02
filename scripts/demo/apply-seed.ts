@@ -116,7 +116,7 @@ export function censusSql(): string {
       (SELECT count(*)::text FROM "InvoiceLineItem" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "invoiceLineItems",
       (SELECT count(*)::text FROM "FeePayment" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "receipts",
       (SELECT count(*)::text FROM "FeePayment" WHERE "schoolId" IN (SELECT "id" FROM s) AND "status" = 'REVERSED') AS "reversedReceipts",
-      (SELECT coalesce(min("number"), '') FROM "FeePayment" WHERE "schoolId" IN (SELECT "id" FROM s) AND "status" = 'REVERSED') AS "reversedReceiptNumber",
+      (SELECT coalesce(min("receiptNumber"), '') FROM "FeePayment" WHERE "schoolId" IN (SELECT "id" FROM s) AND "status" = 'REVERSED') AS "reversedReceiptNumber",
       (SELECT count(*)::text FROM "PaymentAllocation" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "allocations",
       (SELECT count(*)::text FROM "FeeStructure" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "feeStructures",
       (SELECT count(*)::text FROM "FeeStructureItem" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "feeStructureItems",

@@ -2,7 +2,8 @@ import { readFile, readdir } from "node:fs/promises";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import { normalizeGhanaPhone } from "@/lib/phone";
-import { buildDemoSeed, type DemoSeedExpectations } from "../../scripts/demo/generate-seed";
+import { censusDiff, censusSql } from "../../scripts/demo/apply-seed";
+import { buildDemoSeed, SCHOOL_SLUG, type DemoSeedExpectations } from "../../scripts/demo/generate-seed";
 
 /**
  * Guards `scripts/demo/generate-seed.ts`, the generator behind the hosted
@@ -301,6 +302,17 @@ describe("demo preview seed", () => {
     } finally {
       await db.exec(`RESET ROLE;`);
     }
+  }, 60_000);
+
+  it("answers the self-checking census the operator script runs", async () => {
+    // `apply-seed.ts` will not COMMIT unless this query, run against the real
+    // database, agrees with the generator key for key. A column name that only
+    // exists here (the first version asked for `FeePayment.number`, which is
+    // `receiptNumber`) is therefore caught here rather than by a deployment build
+    // that rolls back a fully applied seed.
+    // The census is keyed on the slug, which is the handle an operator types.
+    const result = await db.query<Record<string, string>>(censusSql(), [SCHOOL_SLUG]);
+    expect(censusDiff(expected, result.rows[0] ?? {})).toEqual([]);
   }, 60_000);
 
   it("refuses to run twice against the same database", async () => {
