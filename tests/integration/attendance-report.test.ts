@@ -153,8 +153,8 @@ describe("attendance term report roll-up", () => {
       expect(byName["Yaa Asantewaa"]).toMatchObject({ presentDays: 0, absentDays: 0, lateDays: 0 });
 
       // 2026-04-10 is outside the term, so the last marked day stays in January.
-      expect(byName["Amanoa Boateng"].lastMarkedOn.startsWith("2026-01-09")).toBe(true);
-      expect(byName["Amanoa Boateng"].lastAbsentOn.startsWith("2026-01-09")).toBe(true);
+      expect(byName["Amanoa Boateng"].lastMarkedOn?.slice(0, 10)).toBe("2026-01-09");
+      expect(byName["Amanoa Boateng"].lastAbsentOn?.slice(0, 10)).toBe("2026-01-09");
       // Yaa has no mark for this class, so her rate must render as "no marks yet".
       expect(byName["Yaa Asantewaa"].lastMarkedOn).toBeNull();
     } finally {
