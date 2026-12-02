@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildDemoSeed, SCHOOL_SLUG, type DemoSeedExpectations } from "../../scripts/demo/generate-seed";
-import { ARM_ENV, applyDemoSeed, censusDiff, censusSql, isArmed, seedTransactionBody } from "../../scripts/demo/apply-seed";
+import { ARM_ENV, applyDemoSeed, censusDiff, censusSql, clientOptions, describeSsl, isArmed, seedTransactionBody } from "../../scripts/demo/apply-seed";
 
 /**
  * Unit guards for `scripts/demo/apply-seed.ts` — the part that decides whether a
@@ -14,6 +14,31 @@ const DEMO_PASSWORD_HASH = "$2b$12$000000000000000000000000000000000000000000000
 const seed = buildDemoSeed({ passwordHash: DEMO_PASSWORD_HASH });
 
 describe("demo seed apply", () => {
+  it("encrypts to the pooler without inventing a certificate authority", () => {
+    // The first version of this script died in the build container on
+    // `self-signed certificate in certificate chain`, because `pg` upgrades
+    // sslmode=require to full verification while Prisma does not.
+    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=require").ssl).toEqual({ rejectUnauthorized: false });
+    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=no-verify").ssl).toEqual({ rejectUnauthorized: false });
+    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=disable").ssl).toBe(false);
+    // Unspecified is what the deployment env actually holds, and it is the case
+    // that failed the first two builds: `pg` escalates it to verify-full.
+    expect(clientOptions("postgres://u:***@host:5432/db").ssl).toEqual({ rejectUnauthorized: false });
+    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=verify-full").ssl).toBe(true);
+    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=verify-ca").ssl).toBe(true);
+    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=prefer").ssl).toBe(false);
+    expect(describeSsl("postgres://u:***@host:5432/db?sslmode=require"))
+      .toBe("sslmode=require -> encrypted, certificate chain not verified");
+    expect(describeSsl("postgres://u:***@host:5432/db"))
+      .toBe("sslmode=unspecified -> encrypted, certificate chain not verified");
+    expect(describeSsl("postgres://u:***@host:5432/db?sslmode=verify-full"))
+      .toBe("sslmode=verify-full -> encrypted, certificate chain verified");
+    // Never echo the URL: it carries the password.
+    expect(describeSsl("postgres://secret:***@host:5432/db")).not.toContain("secret");
+    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=require").connectionString)
+      .toBe("postgres://u:***@host:5432/db?sslmode=require");
+  });
+
   it("does nothing unless it is armed with the demo slug", () => {
     expect(isArmed({})).toBe(false);
     expect(isArmed({ [ARM_ENV]: "" })).toBe(false);
@@ -89,7 +114,7 @@ describe("demo seed apply", () => {
     };
 
     await expect(
-      applyDemoSeed({ connectionString: "unused", replace: true, makeClient: makeClient(rowsFor(false)) }),
+      applyDemoSeed({ connectionString: "postgres://u:***@db.example:5432/postgres", replace: true, makeClient: makeClient(rowsFor(false)) }),
     ).rejects.toThrow(/does not match the generator[\s\S]*students: expected 24, found 23/);
     expect(statements).toContain("ROLLBACK");
     expect(statements.some((line) => line === "COMMIT")).toBe(false);
@@ -100,11 +125,14 @@ describe("demo seed apply", () => {
 
     statements.length = 0;
     const census = await applyDemoSeed({
-      connectionString: "unused",
+      log: (line: string) => statements.push(`log:${line}`),
+      connectionString: "postgres://u:***@db.example:5432/postgres",
       replace: true,
       makeClient: makeClient(rowsFor(true)),
     });
     expect(statements).toContain("COMMIT");
+    expect(statements.some((line) => line.startsWith("log:demo:seed:apply -> db.example:5432: sslmode=unspecified")))
+      .toBe(true);
     expect(census["students"]).toBe("24");
     expect(census["billed"]).toBe(seed.expected.billed);
   }, 30_000);
@@ -123,7 +151,7 @@ describe("demo seed apply", () => {
     };
     await expect(
       applyDemoSeed({
-        connectionString: "unused",
+        connectionString: "postgres://u:***@db.example:5432/postgres",
         replace: true,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         makeClient: () => client as any,
@@ -147,7 +175,7 @@ describe("demo seed apply", () => {
     };
     await expect(
       applyDemoSeed({
-        connectionString: "unused",
+        connectionString: "postgres://u:***@db.example:5432/postgres",
         replace: true,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         makeClient: () => client as any,

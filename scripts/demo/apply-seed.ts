@@ -25,7 +25,7 @@
 
 import "dotenv/config";
 import { pathToFileURL } from "node:url";
-import { Client } from "pg";
+import { Client, type ClientConfig } from "pg";
 import { buildDemoSeed, SCHOOL_SLUG, type DemoSeedExpectations } from "./generate-seed";
 
 /** The env var that arms this script. Its value must be the demo school's slug. */
@@ -152,6 +152,37 @@ export function censusDiff(expected: DemoSeedExpectations, actual: Record<string
   return problems;
 }
 
+/**
+ * Supabase's pooler presents a certificate from its own chain. `pg` v8.16 treats
+ * `sslmode=require` as `verify-full` (see the deprecation note in its changelog)
+ * and refuses it, while Prisma's driver does no verification at all — which is why
+ * `prisma migrate deploy` connects from the same container and this script did not.
+ * Honour the mode as written: encrypt, but only verify the chain when asked to.
+ */
+export function clientOptions(connectionString: string): ClientConfig {
+  const params = new URL(connectionString).searchParams;
+  const mode = (params.get("sslmode") ?? params.get("ssl") ?? "").trim();
+  // Unspecified means "encrypt, but do not invent a chain to verify": a URL with no
+  // mode is how Prisma connects from the same container, and `pg` would otherwise
+  // escalate it to `verify-full` and refuse the pooler's certificate. Opt in with
+  // an explicit `sslmode=verify-full`.
+  const ssl = mode === "disable" || mode === "allow" || mode === "prefer" ? false
+    : mode === "verify-ca" || mode === "verify-full" ? true
+    : { rejectUnauthorized: false };
+  return { connectionString, ssl };
+}
+
+/** What `clientOptions` decided, for the build log. Never includes the URL. */
+export function describeSsl(connectionString: string): string {
+  const params = new URL(connectionString).searchParams;
+  const mode = (params.get("sslmode") ?? params.get("ssl") ?? "").trim() || "unspecified";
+  const ssl = clientOptions(connectionString).ssl;
+  const behaviour = ssl === false ? "plaintext"
+    : ssl === true ? "encrypted, certificate chain verified"
+    : "encrypted, certificate chain not verified";
+  return `sslmode=${mode} -> ${behaviour}`;
+}
+
 /** Reads one staff digest of the workspace being replaced, so the shared demo
  *  password survives a reseed without ever being passed in from outside. */
 async function existingPasswordHash(client: SqlClient): Promise<string> {
@@ -190,7 +221,17 @@ async function assertDemoOnlyDatabase(client: SqlClient): Promise<{ schools: num
 
 export async function applyDemoSeed(options: ApplyOptions): Promise<SeedCensus> {
   const log = options.log ?? ((line: string) => process.stdout.write(`${line}\n`));
-  const client = (options.makeClient ?? ((url: string) => new Client({ connectionString: url }) as unknown as SqlClient))(
+  // Say what it will connect to and how, before doing it: this is the line that
+  // turns a failed rebuild from a mystery into a diagnosis. Host only — the URL
+  // carries a password.
+  let target = "";
+  try {
+    target = `${new URL(options.connectionString).host}: ${describeSsl(options.connectionString)}`;
+  } catch {
+    throw new Error("DIRECT_URL (or DATABASE_URL) is not a parseable PostgreSQL connection string");
+  }
+  log(`demo:seed:apply -> ${target}`);
+  const client = (options.makeClient ?? ((url: string) => new Client(clientOptions(url)) as unknown as SqlClient))(
     options.connectionString,
   );
 
