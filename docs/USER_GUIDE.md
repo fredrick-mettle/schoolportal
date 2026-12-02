@@ -1,4 +1,4 @@
-# SchoolDesk user guide — Phases 1–8
+# SchoolDesk user guide — Phases 1–9
 
 ## School administrator / headteacher
 
@@ -64,7 +64,9 @@ The school overview's attendance totals and seven-day chart update from saved at
 5. Save the entered marks. Blank students are left unchanged. Existing marks can be corrected while the term and year remain active, but cannot be cleared or deleted. Changes are recorded in the school audit log.
 6. Choose **Export CSV** to download the selected assessment roster and raw marks. Students enrolled on the assessment date are included; a blank score means no mark was entered. The export remains raw marks (not grade results), is audit-logged, and is limited to 500 students.
 
-A per-assessment percentage is calculated as `score ÷ maximum × 100`, rounded half-up to the nearest 0.01 percentage point. A mark correction updates its derived grade. The first scale may be configured after marks exist and then applies to those marks. Once any grade scale exists and at least one mark has been saved in that academic year, the scale becomes read-only for that year. This workflow does not calculate weighted term averages, generate report cards, publish results, or notify parents.
+A per-assessment percentage is calculated as `score ÷ maximum × 100`, rounded half-up to the nearest 0.01 percentage point. A mark correction updates its derived grade. The first scale may be configured after marks exist and then applies to those marks. Once any grade scale exists and at least one mark has been saved in that academic year, the scale becomes read-only for that year.
+
+The **Term result preview** for the selected class/subject gives each eligible assessment equal weight after converting its mark to a percentage. A student is eligible for an assessment only when currently enrolled in that class on its date. If any eligible assessment mark is missing, the preview shows **Incomplete**—it does not assume zero. Complete averages are rounded half-up to 0.01% and use the configured grade bands when available. The preview recalculates from saved marks but is not stored, finalized, exported, or published. Configurable weights, report cards, parent access, and notifications are not enabled.
 
 ### Dashboard
 
@@ -84,7 +86,7 @@ The dashboard is finance-scoped: it shows recorded school-fee totals, outstandin
 
 ## Teacher
 
-Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark; teachers cannot change the grade scale. Term averages, report cards, and parent sharing are not enabled.
+Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and complete equal-weight term average; teachers cannot change the grade scale. Term results are draft previews only—final results, report cards, and parent sharing are not enabled.
 
 ## Parent / guardian
 

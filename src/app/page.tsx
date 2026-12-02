@@ -7,7 +7,7 @@ const features = [
   { icon: UsersRound, title: "Student records, in one place", text: "Keep student profiles, class lists and guardian details organized and easy to find." },
   { icon: CreditCard, title: "Clearer fee tracking", text: "Record school-confirmed payments and follow balances across class invoices." },
   { icon: ClipboardCheck, title: "Attendance without the paper chase", text: "Help teachers mark a class quickly and keep an attendance history for the term." },
-  { icon: BookOpenCheck, title: "Assessment marks, clearly graded", text: "Enter class and subject marks, apply your school’s own grade bands, and export an authorized raw-score sheet. Term results and report cards are planned." },
+  { icon: BookOpenCheck, title: "Assessment marks, clearly graded", text: "Enter class and subject marks, apply your school’s own grade bands, and export an authorized raw-score sheet. Draft term-result previews are available; final reports and publishing are planned." },
   { icon: MessageCircleMore, title: "School-to-home communication", text: "Parent access, announcements and SMS/WhatsApp delivery are planned; no messages are sent by the current app." },
   { icon: ShieldCheck, title: "Private school workspaces", text: "Each school’s records are separated, with access based on the person’s school role." },
 ];
