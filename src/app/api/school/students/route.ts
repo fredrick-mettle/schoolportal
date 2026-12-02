@@ -5,6 +5,7 @@ import { isSameOriginRequest } from "@/lib/auth/origin";
 import { accraDateKey, dateOnlyUtc } from "@/lib/format";
 import { normalizeGhanaPhone } from "@/lib/phone";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
+import { studentDirectoryInclude } from "@/server/services/students";
 
 export const runtime = "nodejs";
 
@@ -60,7 +61,31 @@ const updateStudentSchema = z.object({
 
 const statusSchema = z.object({ action: z.literal("set-student-status"), studentId: uuid, status: z.enum(["LEFT", "ARCHIVED"]) });
 const searchStudentsSchema = z.object({ action: z.literal("search-students"), query: z.string().trim().max(100) });
-const payloadSchema = z.discriminatedUnion("action", [searchStudentsSchema, createStudentSchema, updateStudentSchema, statusSchema]);
+
+const saveGuardianSchema = z.object({
+  action: z.literal("save-guardian"),
+  studentId: uuid,
+  guardianId: uuid.optional(),
+  fullName: z.string().trim().min(2).max(120),
+  phone: z.string().trim().min(9).max(24),
+  email: z.union([z.string().trim().email().max(254), z.literal("")]).optional().transform((value) => (value ? value.toLowerCase() : "")),
+  relationship: z.string().trim().min(2).max(40),
+  isPrimary: z.boolean(),
+});
+const removeGuardianSchema = z.object({ action: z.literal("remove-guardian"), studentId: uuid, guardianId: uuid });
+const saveConsentSchema = z.object({
+  action: z.literal("save-consent"),
+  studentId: uuid,
+  clearConsent: z.boolean().optional().default(false),
+  consentMethod: z.enum(["SIGNED_FORM", "VERBAL", "WHATSAPP_OR_SMS_REPLY", "EMAIL", "OTHER"]).optional(),
+  consentCollectedAt: dateOnly.optional(),
+  consentReference: z.string().trim().max(80).optional().default(""),
+}).superRefine((payload, issues) => {
+  if (payload.clearConsent) return;
+  if (!payload.consentMethod) issues.addIssue({ code: "custom", path: ["consentMethod"], message: "Choose how consent was collected." });
+  if (!payload.consentCollectedAt) issues.addIssue({ code: "custom", path: ["consentCollectedAt"], message: "Enter the date consent was collected." });
+});
+const payloadSchema = z.discriminatedUnion("action", [searchStudentsSchema, createStudentSchema, updateStudentSchema, statusSchema, saveGuardianSchema, removeGuardianSchema, saveConsentSchema]);
 type GuardianInput = z.infer<typeof guardianSchema>;
 
 function dateAtUtcMidnight(value: string) {
@@ -142,6 +167,10 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Date of birth cannot be in the future." }, { status: 400 });
   }
 
+  if (payload.action === "save-consent" && !payload.clearConsent && payload.consentCollectedAt && payload.consentCollectedAt > today) {
+    return NextResponse.json({ error: "The consent collection date cannot be in the future." }, { status: 400 });
+  }
+
   const normalizedGuardianPhones = payload.action === "create-student"
     ? payload.guardians.map((guardian) => normalizeGhanaPhone(guardian.phone))
     : [];
@@ -165,31 +194,7 @@ export async function POST(request: Request) {
               where,
               orderBy: { createdAt: "desc" },
               take: 100,
-              include: {
-                enrollments: {
-                  where: { isCurrent: true, status: "ACTIVE" },
-                  take: 1,
-                  orderBy: { startsOn: "desc" },
-                  include: { schoolClass: { select: { name: true, stream: true } }, academicYear: { select: { name: true } } },
-                },
-                photos: {
-                  take: 1,
-                  orderBy: { updatedAt: "desc" },
-                  select: { id: true, updatedAt: true },
-                },
-                guardians: {
-                  orderBy: [{ isPrimary: "desc" }],
-                  include: {
-                    parentProfile: {
-                      include: {
-                        membership: {
-                          include: { user: { select: { fullName: true, email: true, phoneE164: true, status: true } } },
-                        },
-                      },
-                    },
-                  },
-                },
-              },
+              include: studentDirectoryInclude,
             }),
             tx.student.count({ where }),
           ]);
@@ -270,6 +275,155 @@ export async function POST(request: Request) {
           }
           return { message: payload.status === "LEFT" ? "Student marked as left; historical records are retained." : "Student archived; historical records are retained." };
         }
+        case "save-guardian": {
+          const student = await tx.student.findFirst({ where: { id: payload.studentId, schoolId: context.schoolId }, select: { id: true, fullName: true } });
+          if (!student) throw new Error("STUDENT_NOT_FOUND");
+          let phoneE164: string;
+          try { phoneE164 = normalizeGhanaPhone(payload.phone); }
+          catch (error) { throw new Error(error instanceof Error ? error.message : "Enter a valid Ghana phone number for the guardian."); }
+
+          const links = await tx.studentGuardian.findMany({
+            where: { schoolId: context.schoolId, studentId: student.id },
+            select: { id: true, parentProfileId: true, isPrimary: true },
+            orderBy: { id: "asc" },
+          });
+          const currentLink = payload.guardianId ? links.find((link) => link.id === payload.guardianId) : undefined;
+          if (payload.guardianId && !currentLink) throw new Error("GUARDIAN_NOT_FOUND");
+          if (!currentLink && links.length >= 4) throw new Error("GUARDIAN_LIMIT");
+
+          // The phone number identifies the guardian account, so reusing it re-points the
+          // link at that account instead of creating a duplicate person.
+          const parentProfileId = await ensureParentProfile(tx, context.schoolId, {
+            fullName: payload.fullName,
+            phone: payload.phone,
+            email: payload.email || null,
+            relationship: payload.relationship,
+            isPrimary: payload.isPrimary,
+          }, phoneE164);
+
+          // A guardian account can only be linked to a child once: re-saving the same
+          // phone number updates the existing link instead of tripping the unique index.
+          const duplicateLink = await tx.studentGuardian.findFirst({
+            where: { schoolId: context.schoolId, studentId: student.id, parentProfileId },
+            select: { id: true },
+          });
+          if (duplicateLink && duplicateLink.id !== currentLink?.id) {
+            await tx.studentGuardian.update({
+              where: { id: duplicateLink.id },
+              data: { relationship: payload.relationship, isPrimary: payload.isPrimary || links.length === 1 },
+            });
+            await writeAudit(tx, context.schoolId, context.userId, "GUARDIAN_LINK_UPDATED", student.id, {
+              source: "student_management",
+              guardianId: duplicateLink.id,
+              mergedDuplicate: true,
+            });
+            return { message: "That phone number already belongs to a linked guardian of this student, so the existing contact was updated instead of adding a duplicate." };
+          }
+
+          const profile = await tx.parentProfile.findUnique({ where: { id: parentProfileId }, select: { membershipId: true } });
+          const membership = profile ? await tx.schoolMembership.findUnique({
+            where: { id: profile.membershipId },
+            select: { userId: true, user: { select: { fullName: true, email: true } } },
+          }) : null;
+          if (membership) {
+            const sharedAccount = (await tx.schoolMembership.count({ where: { userId: membership.userId } })) > 1;
+            const accountChanged = membership.user.fullName !== payload.fullName || (membership.user.email ?? "") !== (payload.email || "");
+            if (sharedAccount && accountChanged) throw new Error("GUARDIAN_SHARED_ACCOUNT");
+            if (!sharedAccount && accountChanged) {
+              if (payload.email) {
+                const emailOwner = await tx.user.findUnique({ where: { email: payload.email }, select: { id: true } });
+                if (emailOwner && emailOwner.id !== membership.userId) throw new Error("GUARDIAN_CONTACT_CONFLICT");
+              }
+              await tx.user.update({ where: { id: membership.userId }, data: { fullName: payload.fullName, email: payload.email || null } });
+            }
+          }
+
+          const isPrimary = payload.isPrimary || links.length === 0;
+          if (isPrimary) {
+            await tx.studentGuardian.updateMany({
+              where: { schoolId: context.schoolId, studentId: student.id, ...(currentLink ? { id: { not: currentLink.id } } : {}) },
+              data: { isPrimary: false },
+            });
+          }
+
+          let guardianId: string;
+          if (currentLink) {
+            await tx.studentGuardian.update({
+              where: { id: currentLink.id },
+              data: { parentProfileId, relationship: payload.relationship, isPrimary },
+            });
+            guardianId = currentLink.id;
+          } else {
+            const created = await tx.studentGuardian.create({
+              data: { schoolId: context.schoolId, studentId: student.id, parentProfileId, relationship: payload.relationship, isPrimary },
+            });
+            guardianId = created.id;
+          }
+
+          await writeAudit(tx, context.schoolId, context.userId, currentLink ? "GUARDIAN_LINK_UPDATED" : "GUARDIAN_LINK_ADDED", student.id, {
+            source: "student_management",
+            guardianId,
+            isPrimary,
+            linkedExistingAccount: currentLink?.parentProfileId !== parentProfileId,
+          });
+          return {
+            message: isPrimary && !payload.isPrimary
+              ? `Guardian saved and set as the primary contact because ${student.fullName} had no primary contact.`
+              : currentLink ? "Guardian contact updated." : "Guardian contact added.",
+          };
+        }
+        case "remove-guardian": {
+          const link = await tx.studentGuardian.findFirst({
+            where: { id: payload.guardianId, schoolId: context.schoolId, studentId: payload.studentId },
+            select: { id: true, isPrimary: true },
+          });
+          if (!link) throw new Error("GUARDIAN_NOT_FOUND");
+          const remaining = await tx.studentGuardian.count({ where: { schoolId: context.schoolId, studentId: payload.studentId, id: { not: link.id } } });
+          // Only this student's link is removed: the guardian account, their other children,
+          // and every historical record stay untouched.
+          await tx.studentGuardian.delete({ where: { id: link.id } });
+          await writeAudit(tx, context.schoolId, context.userId, "GUARDIAN_LINK_REMOVED", payload.studentId, {
+            source: "student_management",
+            guardianId: link.id,
+            removedPrimary: link.isPrimary,
+            remainingGuardians: remaining,
+          });
+          return {
+            message: link.isPrimary && remaining
+              ? `Guardian unlinked. ${remaining} guardian${remaining === 1 ? "" : "s"} still ${remaining === 1 ? "is" : "are"} linked, but no primary contact is set — choose one before the next term.`
+              : "Guardian unlinked from this student. The account and its history remain in the school records.",
+          };
+        }
+        case "save-consent": {
+          const student = await tx.student.findFirst({ where: { id: payload.studentId, schoolId: context.schoolId }, select: { id: true } });
+          if (!student) throw new Error("STUDENT_NOT_FOUND");
+          if (payload.clearConsent) {
+            await tx.student.update({
+              where: { id: student.id },
+              data: { consentMethod: null, consentCollectedAt: null, consentReference: null, consentByMembershipId: null },
+            });
+            await writeAudit(tx, context.schoolId, context.userId, "STUDENT_CONSENT_CLEARED", student.id);
+            return { message: "Consent record cleared. This student now shows as having no recorded guardian consent." };
+          }
+          const reference = payload.consentReference.trim();
+          if (reference.length > 0 && reference.length < 2) throw new Error("GUARDIAN_CONSENT_REFERENCE");
+          if (!payload.consentMethod || !payload.consentCollectedAt) throw new Error("Choose how consent was collected and the date it was collected.");
+          await tx.student.update({
+            where: { id: student.id },
+            data: {
+              consentMethod: payload.consentMethod,
+              consentCollectedAt: dateAtUtcMidnight(payload.consentCollectedAt),
+              consentReference: reference || null,
+              consentByMembershipId: context.membershipId,
+            },
+          });
+          await writeAudit(tx, context.schoolId, context.userId, "STUDENT_CONSENT_RECORDED", student.id, {
+            source: "student_management",
+            consentMethod: payload.consentMethod,
+            consentCollectedAt: payload.consentCollectedAt,
+          });
+          return { message: "Guardian consent recorded for this student." };
+        }
       }
     });
     return NextResponse.json(result, { status: payload.action === "create-student" ? 201 : 200 });
@@ -278,6 +432,10 @@ export async function POST(request: Request) {
     if (message === "SCHOOL_ACCESS_PAUSED") return NextResponse.json({ error: "This school workspace is suspended." }, { status: 403 });
     if (message === "GUARDIAN_CONTACT_CONFLICT") return NextResponse.json({ error: "A guardian contact conflicts with an existing account. Verify the phone/email with the school administrator before linking." }, { status: 409 });
     if (message === "STUDENT_NOT_FOUND") return NextResponse.json({ error: "Student record not found in this school." }, { status: 404 });
+    if (message === "GUARDIAN_NOT_FOUND") return NextResponse.json({ error: "That guardian link no longer exists on this student. Reload the page and try again." }, { status: 404 });
+    if (message === "GUARDIAN_LIMIT") return NextResponse.json({ error: "A student can have up to four guardian contacts. Remove one before adding another." }, { status: 409 });
+    if (message === "GUARDIAN_SHARED_ACCOUNT") return NextResponse.json({ error: "This guardian account is shared with another school workspace, so the name or email cannot be changed here. Update the relationship or primary contact, or ask support." }, { status: 409 });
+    if (message === "GUARDIAN_CONSENT_REFERENCE") return NextResponse.json({ error: "A consent reference needs at least 2 characters. Leave it blank if you have no form number." }, { status: 400 });
     if (/choose an active class|enrollment date must fall/i.test(message)) return NextResponse.json({ error: message }, { status: 400 });
     if (error && typeof error === "object" && "code" in error && error.code === "P2002") return NextResponse.json({ error: "A student, guardian, or admission number with those details already exists in this school." }, { status: 409 });
     console.error("Student management mutation failed.", message);

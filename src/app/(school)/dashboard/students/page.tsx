@@ -5,6 +5,7 @@ import { auth } from "@/lib/auth";
 import { requireActiveSchoolContext } from "@/lib/auth/context";
 import { accraDateKey } from "@/lib/format";
 import { withTenantContext } from "@/lib/tenancy/context";
+import { studentDirectoryInclude } from "@/server/services/students";
 
 export const metadata: Metadata = { title: "Students" };
 
@@ -20,31 +21,7 @@ export default async function StudentsPage() {
         where,
         orderBy: { createdAt: "desc" },
         take: 100,
-        include: {
-          enrollments: {
-            where: { isCurrent: true, status: "ACTIVE" },
-            take: 1,
-            orderBy: { startsOn: "desc" },
-            include: { schoolClass: { select: { name: true, stream: true } }, academicYear: { select: { name: true } } },
-          },
-          photos: {
-            take: 1,
-            orderBy: { updatedAt: "desc" },
-            select: { id: true, updatedAt: true },
-          },
-          guardians: {
-            orderBy: [{ isPrimary: "desc" }],
-            include: {
-              parentProfile: {
-                include: {
-                  membership: {
-                    include: { user: { select: { fullName: true, email: true, phoneE164: true, status: true } } },
-                  },
-                },
-              },
-            },
-          },
-        },
+        include: studentDirectoryInclude,
       }),
       tx.student.count({ where }),
     ]);
