@@ -159,28 +159,65 @@ export function censusDiff(expected: DemoSeedExpectations, actual: Record<string
  * `prisma migrate deploy` connects from the same container and this script did not.
  * Honour the mode as written: encrypt, but only verify the chain when asked to.
  */
-export function clientOptions(connectionString: string): ClientConfig {
-  const params = new URL(connectionString).searchParams;
-  const mode = (params.get("sslmode") ?? params.get("ssl") ?? "").trim();
+/** The `sslmode` a connection string asks for, without parsing the whole URL: the
+ *  password is in there, and `URL` would re-encode it. */
+function sslModeOf(connectionString: string): string {
+  const query = connectionString.indexOf("?");
+  if (query < 0) return "";
+  const pair = connectionString
+    .slice(query + 1)
+    .split("&")
+    .find((param) => /^ssl(mode)?=/i.test(param));
+  return (pair?.split("=")[1] ?? "").trim();
+}
+
+/** Replace (or add) the `sslmode` parameter, leaving every other parameter alone. */
+function withSslMode(connectionString: string, mode: string): string {
+  const query = connectionString.indexOf("?");
+  if (query < 0) return `${connectionString}?sslmode=${mode}`;
+  const head = connectionString.slice(0, query);
+  const kept = connectionString
+    .slice(query + 1)
+    .split("&")
+    .filter((param) => param !== "" && !/^ssl(mode)?=/i.test(param));
+  return `${head}?${[...kept, `sslmode=${mode}`].join("&")}`;
+}
+
+export type SslDecision = { ssl: boolean | { rejectUnauthorized: boolean}; mode: string };
+
+/** What the connection string asks for, and what to hand the driver — as one
+ *  decision, so the two can never disagree. Exported for the log line and tests. */
+export function resolveSsl(connectionString: string): SslDecision {
+  const mode = sslModeOf(connectionString);
   // Unspecified means "encrypt, but do not invent a chain to verify": a URL with no
   // mode is how Prisma connects from the same container, and `pg` would otherwise
-  // escalate it to `verify-full` and refuse the pooler's certificate. Opt in with
-  // an explicit `sslmode=verify-full`.
+  // escalate it to `verify-full` and refuse the pooler's certificate. Opt in with an
+  // explicit `sslmode=verify-full`.
   const ssl = mode === "disable" || mode === "allow" || mode === "prefer" ? false
     : mode === "verify-ca" || mode === "verify-full" ? true
     : { rejectUnauthorized: false };
-  return { connectionString, ssl };
+  return { ssl, mode: mode === "" ? "unspecified" : mode };
+}
+
+export function clientOptions(connectionString: string): ClientConfig {
+  const { ssl } = resolveSsl(connectionString);
+  // `pg` rebuilds its connection parameters from the URL *after* these options, so
+  // an `sslmode=require` in the URL overrides an explicit `ssl` — which is how the
+  // pooler's self-signed chain broke two builds that looked correctly configured.
+  // So rewrite the parameter to say what was decided: `no-verify` is how
+  // pg-connection-string spells "encrypted, chain unchecked".
+  const mode = ssl === false ? "disable" : ssl === true ? "verify-full" : "no-verify";
+  return { connectionString: withSslMode(connectionString, mode), ssl };
 }
 
 /** What `clientOptions` decided, for the build log. Never includes the URL. */
 export function describeSsl(connectionString: string): string {
-  const params = new URL(connectionString).searchParams;
-  const mode = (params.get("sslmode") ?? params.get("ssl") ?? "").trim() || "unspecified";
-  const ssl = clientOptions(connectionString).ssl;
-  const behaviour = ssl === false ? "plaintext"
-    : ssl === true ? "encrypted, certificate chain verified"
-    : "encrypted, certificate chain not verified";
-  return `sslmode=${mode} -> ${behaviour}`;
+  const { ssl, mode } = resolveSsl(connectionString);
+  const behaviour =
+    ssl === false ? "plaintext" : ssl === true ? "encrypted, certificate chain verified" : "encrypted, certificate chain not verified";
+  return `sslmode=${mode} -> ${behaviour} (driver asked for sslmode=${
+    ssl === false ? "disable" : ssl === true ? "verify-full" : "no-verify"
+  })`;
 }
 
 /** Reads one staff digest of the workspace being replaced, so the shared demo

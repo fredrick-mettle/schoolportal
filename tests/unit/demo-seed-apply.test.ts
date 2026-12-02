@@ -15,28 +15,36 @@ const seed = buildDemoSeed({ passwordHash: DEMO_PASSWORD_HASH });
 
 describe("demo seed apply", () => {
   it("encrypts to the pooler without inventing a certificate authority", () => {
-    // The first version of this script died in the build container on
-    // `self-signed certificate in certificate chain`, because `pg` upgrades
-    // sslmode=require to full verification while Prisma does not.
-    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=require").ssl).toEqual({ rejectUnauthorized: false });
-    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=no-verify").ssl).toEqual({ rejectUnauthorized: false });
-    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=disable").ssl).toBe(false);
-    // Unspecified is what the deployment env actually holds, and it is the case
-    // that failed the first two builds: `pg` escalates it to verify-full.
-    expect(clientOptions("postgres://u:***@host:5432/db").ssl).toEqual({ rejectUnauthorized: false });
-    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=verify-full").ssl).toBe(true);
-    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=verify-ca").ssl).toBe(true);
-    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=prefer").ssl).toBe(false);
-    expect(describeSsl("postgres://u:***@host:5432/db?sslmode=require"))
-      .toBe("sslmode=require -> encrypted, certificate chain not verified");
-    expect(describeSsl("postgres://u:***@host:5432/db"))
-      .toBe("sslmode=unspecified -> encrypted, certificate chain not verified");
-    expect(describeSsl("postgres://u:***@host:5432/db?sslmode=verify-full"))
-      .toBe("sslmode=verify-full -> encrypted, certificate chain verified");
+    // `pg` escalates sslmode=require — and no sslmode at all — to full chain
+    // verification, which the pooler's self-signed certificate cannot pass, and it
+    // re-derives that from the URL *after* applying explicit options. So the
+    // rewrite has to land in the connection string, not only in the options.
+    const require = clientOptions("postgres://u:***@host:5432/db?sslmode=require");
+    expect(require.ssl).toEqual({ rejectUnauthorized: false });
+    expect(require.connectionString).toContain("sslmode=no-verify");
+    expect(require.connectionString).not.toContain("require");
+
+    const plain = clientOptions("postgres://u:***@host:5432/db?sslmode=disable");
+    expect(plain.ssl).toBe(false);
+    expect(plain.connectionString).toContain("sslmode=disable");
+
+    const verified = clientOptions("postgres://u:***@host:5432/db?sslmode=verify-full");
+    expect(verified.ssl).toBe(true);
+    expect(verified.connectionString).toContain("sslmode=verify-full");
+
+    // An unspecified mode must not become a certificate requirement the URL never
+    // asked for, and every other parameter has to survive the rewrite untouched.
+    const bare = clientOptions("postgres://u:***@host:5432/db");
+    expect(bare.ssl).toEqual({ rejectUnauthorized: false });
+    expect(bare.connectionString).toBe("postgres://u:***@host:5432/db?sslmode=no-verify");
+    const mixed = clientOptions("postgres://u:***@host:5432/postgres?pgbouncer=true&connect_timeout=15&sslmode=require");
+    expect(mixed.connectionString).toBe(
+      "postgres://u:***@host:5432/postgres?pgbouncer=true&connect_timeout=15&sslmode=no-verify",
+    );
+    expect(describeSsl("postgres://secret:***@host:5432/db?sslmode=require"))
+      .toBe("sslmode=require -> encrypted, certificate chain not verified (driver asked for sslmode=no-verify)");
     // Never echo the URL: it carries the password.
     expect(describeSsl("postgres://secret:***@host:5432/db")).not.toContain("secret");
-    expect(clientOptions("postgres://u:***@host:5432/db?sslmode=require").connectionString)
-      .toBe("postgres://u:***@host:5432/db?sslmode=require");
   });
 
   it("does nothing unless it is armed with the demo slug", () => {
