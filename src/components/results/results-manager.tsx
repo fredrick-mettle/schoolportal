@@ -1,0 +1,256 @@
+"use client";
+
+import type { FormEvent, ReactNode } from "react";
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  BookOpenCheck,
+  CalendarDays,
+  CheckCircle2,
+  ClipboardCheck,
+  Download,
+  FileText,
+  GraduationCap,
+  LoaderCircle,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  UsersRound,
+} from "lucide-react";
+import { buttonClassName } from "@/components/ui/button";
+import { formatGradePercent, calculateAssessmentGrade } from "@/lib/grading";
+import { formatGhanaDate } from "@/lib/format";
+import type { ResultsWorkspaceData } from "@/server/services/results";
+
+type ResultPayload = { error?: string; message?: string; assessmentId?: string; savedCount?: number };
+type Mutation = Record<string, unknown>;
+type EditableGradeBand = { label: string; minimumPercent: string };
+
+function Field({ label, htmlFor, hint, children }: { label: string; htmlFor: string; hint?: string; children: ReactNode }) {
+  return <div><label htmlFor={htmlFor} className="field-label">{label}</label>{children}{hint && <p className="mt-1 text-[10px] leading-4 text-slate-500">{hint}</p>}</div>;
+}
+
+function decimalForInput(value: string) {
+  if (!value) return "";
+  const normalized = value.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  return normalized || "0";
+}
+
+export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
+  const router = useRouter();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [title, setTitle] = useState("");
+  const [assessmentDate, setAssessmentDate] = useState(data.defaultAssessmentDate);
+  const [maxScore, setMaxScore] = useState("100");
+  const [scores, setScores] = useState<Record<string, string>>(() => Object.fromEntries(data.students.map((student) => [student.id, decimalForInput(student.score)])));
+  const [gradeBands, setGradeBands] = useState<EditableGradeBand[]>(() => data.gradeBands.map((band) => ({
+    label: band.label,
+    minimumPercent: formatGradePercent(band.minimumBasisPoints),
+  })));
+
+  const courseValue = data.selectedClassId && data.selectedSubjectId ? `${data.selectedClassId}:${data.selectedSubjectId}` : "";
+  const markedStudents = data.students.filter((student) => (scores[student.id] ?? "").trim() !== "");
+  const canCreate = Boolean(data.activeTerm && courseValue && !data.workspaceMessage);
+  const canSaveScores = Boolean(data.activeTerm && data.selectedAssessment && !data.tooManyStudents && data.students.length && !busy);
+  const canEditGradeScale = Boolean(data.activeYear && data.isSchoolLeader && !data.gradeScaleLocked && !busy);
+  const canSaveGradeScale = Boolean(canEditGradeScale && gradeBands.length > 0);
+  const selectedMaxScore = data.selectedAssessment?.maxScore ?? "0";
+
+  async function post(payload: Mutation): Promise<ResultPayload | null> {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch("/api/school/results", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json().catch(() => ({})) as ResultPayload;
+      if (!response.ok) {
+        setError(result.error || "The assessment request could not be completed.");
+        return null;
+      }
+      setNotice(result.message || "Assessment marks saved.");
+      return result;
+    } catch {
+      setError("We could not reach the server. Check your connection and try again.");
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function createAssessment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!data.selectedClassId || !data.selectedSubjectId) return;
+    const result = await post({
+      action: "create-assessment",
+      classId: data.selectedClassId,
+      subjectId: data.selectedSubjectId,
+      title,
+      assessmentDate,
+      maxScore,
+    });
+    if (result?.assessmentId) {
+      router.push(`/dashboard/results?course=${encodeURIComponent(courseValue)}&assessmentId=${encodeURIComponent(result.assessmentId)}`);
+    }
+  }
+
+  async function saveScores(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!data.selectedAssessment || !markedStudents.length) return;
+    const result = await post({
+      action: "save-scores",
+      assessmentId: data.selectedAssessment.id,
+      scores: markedStudents.map((student) => ({ studentId: student.id, score: scores[student.id]!.trim() })),
+    });
+    if (result) {
+      setScores((current) => Object.fromEntries(data.students.map((student) => [
+        student.id,
+        current[student.id]?.trim() ? current[student.id]! : decimalForInput(student.score),
+      ])));
+      router.refresh();
+    }
+  }
+
+  async function saveGradeScale(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!data.activeYear || !canSaveGradeScale) return;
+    const result = await post({
+      action: "save-grade-scale",
+      bands: gradeBands.map((band) => ({ label: band.label, minimumPercent: band.minimumPercent })),
+    });
+    if (result) router.refresh();
+  }
+
+  function addGradeBand() {
+    setGradeBands((current) => [...current, { label: "", minimumPercent: current.length ? "" : "0" }]);
+  }
+
+  function updateGradeBand(index: number, key: keyof EditableGradeBand, value: string) {
+    setGradeBands((current) => current.map((band, bandIndex) => bandIndex === index ? { ...band, [key]: value } : band));
+  }
+
+  function removeGradeBand(index: number) {
+    setGradeBands((current) => current.filter((_, bandIndex) => bandIndex !== index));
+  }
+
+  function updateScore(studentId: string, value: string) {
+    setScores((current) => ({ ...current, [studentId]: value }));
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+        <div><p className="eyebrow">Academic workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Assessment marks</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Create class and subject assessments, record exact marks, and apply your school’s grade bands to individual assessment percentages. Term averages, report cards, and parent publishing are not enabled.</p></div>
+        <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Leadership and assigned teachers</div>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Metric icon={BookOpenCheck} label="Available class subjects" value={data.courses.length.toLocaleString("en-GH")} tone="bg-blue-50 text-blue-700" />
+        <Metric icon={FileText} label="Assessments this term" value={data.assessments.length.toLocaleString("en-GH")} tone="bg-violet-50 text-violet-700" />
+        <Metric icon={UsersRound} label="Students on roster" value={data.students.length.toLocaleString("en-GH")} tone="bg-teal-50 text-teal-700" />
+      </div>
+
+      {(error || notice) && <div aria-live="polite" className={`flex items-start gap-2.5 rounded-xl border px-4 py-3 text-sm ${error ? "border-rose-200 bg-rose-50 text-rose-800" : "border-teal-200 bg-teal-50 text-teal-900"}`}>{error ? <AlertTriangle size={17} className="mt-0.5 shrink-0" /> : <CheckCircle2 size={17} className="mt-0.5 shrink-0" />}<p>{error || notice}</p></div>}
+
+      <div className="flex items-start gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs leading-5 text-blue-900"><ShieldCheck size={16} className="mt-0.5 shrink-0" /><p><strong>Mark controls.</strong> Teachers can only enter scores for assigned class and subject pairs in the active academic year. Scores must be from zero to the assessment maximum, with up to two decimal places. Blank students are left unchanged. Saved marks can be corrected while the term is active; they cannot be deleted.</p></div>
+
+      {data.activeYear && <section className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div><h2 className="text-sm font-bold text-navy-900">Assessment grade scale · {data.activeYear.name}</h2><p className="mt-1 max-w-3xl text-[11px] leading-5 text-slate-500">Set your school’s own grade labels and minimum percentages. Each mark becomes `(score ÷ maximum) × 100`, rounded half-up to 0.01%; the highest threshold not greater than that percentage determines its grade.</p></div>
+          <span className="rounded-xl bg-violet-50 p-2 text-violet-700"><ClipboardCheck size={17} /></span>
+        </div>
+        <p className="mt-3 rounded-xl border border-blue-100 bg-blue-50 px-3 py-2.5 text-[10px] leading-5 text-blue-900">This is per-assessment grading only—not a term average or report card. Thresholds are inclusive, and a 0% band is required. The first scale can be configured after marks exist and will apply to them; once a scale and saved marks both exist, the scale is locked for the academic year.</p>
+
+        {data.gradeScaleLocked && <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[10px] leading-5 text-amber-900"><ShieldCheck size={14} className="mt-0.5 shrink-0" /><p>This grade scale is read-only because assessment marks have been saved for this academic year.</p></div>}
+        {!data.isSchoolLeader && !data.gradeBands.length && <p className="mt-3 rounded-xl bg-slate-50 px-3 py-3 text-xs text-slate-600">School leadership has not configured a grade scale for this academic year. Marks remain raw until a scale is set.</p>}
+
+        {data.isSchoolLeader && !data.gradeScaleLocked ? <form onSubmit={saveGradeScale} className="mt-4">
+          <div className="space-y-3">
+            {gradeBands.map((band, index) => <div key={index} className="grid gap-3 rounded-xl border border-slate-100 bg-slate-50/70 p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+              <Field label={`Grade label ${index + 1}`} htmlFor={`grade-band-label-${index}`} hint="For example, use the label defined by your school."><input id={`grade-band-label-${index}`} type="text" maxLength={20} required className="field-control min-h-9 py-2 text-xs" value={band.label} disabled={!canEditGradeScale} onChange={(event) => updateGradeBand(index, "label", event.target.value)} placeholder="e.g. A1" /></Field>
+              <Field label="Minimum percentage" htmlFor={`grade-band-minimum-${index}`} hint="Inclusive threshold, from 0 to 100."><input id={`grade-band-minimum-${index}`} type="number" inputMode="decimal" min="0" max="100" step="0.01" required className="field-control min-h-9 py-2 text-xs" value={band.minimumPercent} disabled={!canEditGradeScale} onChange={(event) => updateGradeBand(index, "minimumPercent", event.target.value)} placeholder="e.g. 80" /></Field>
+              <button type="button" onClick={() => removeGradeBand(index)} disabled={!canEditGradeScale} aria-label={`Remove grade band ${index + 1}`} className={buttonClassName("secondary", "min-h-9 px-3 text-xs text-rose-700")}><Trash2 size={14} /> Remove</button>
+            </div>)}
+          </div>
+          <div className="mt-3 flex flex-wrap justify-between gap-3">
+            <button type="button" onClick={addGradeBand} disabled={!canEditGradeScale || gradeBands.length >= 20} className={buttonClassName("secondary", "min-h-9 px-3 text-xs")}><Plus size={14} /> Add grade band</button>
+            <button type="submit" disabled={!canSaveGradeScale} className={buttonClassName("primary", "min-h-9 px-4 text-xs")}>{busy ? <LoaderCircle size={14} className="animate-spin" /> : <ClipboardCheck size={14} />} Save grade scale</button>
+          </div>
+          {!gradeBands.length && <p className="mt-2 text-[10px] leading-5 text-slate-500">Add at least one band and include a 0% minimum threshold before saving.</p>}
+        </form> : data.gradeBands.length > 0 && <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{data.gradeBands.map((band) => <div key={`${band.label}-${band.minimumBasisPoints}`} className="flex items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50 px-3 py-2.5"><span className="text-xs font-bold text-navy-900">{band.label}</span><span className="text-[10px] font-medium text-slate-500">≥ {formatGradePercent(band.minimumBasisPoints)}%</span></div>)}</div>}
+      </section>}
+
+      {data.workspaceMessage && <div className="flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900"><AlertTriangle size={16} className="mt-0.5 shrink-0" /><div><p className="font-semibold">Assessment entry is unavailable for this selection.</p><p className="mt-1">{data.workspaceMessage}</p>{(!data.activeTerm || !data.courses.length) && <Link href="/dashboard/setup" className="mt-2 inline-flex font-bold text-blue-700">Open school setup →</Link>}</div></div>}
+
+      <section className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-bold text-navy-900">Choose a class and subject</h2><p className="mt-1 text-[11px] leading-5 text-slate-500">{data.activeTerm ? `Active term: ${data.activeTerm.name} · ${data.activeTerm.academicYearName} (${formatGhanaDate(data.activeTerm.startsOn)}–${formatGhanaDate(data.activeTerm.endsOn)})` : "An active academic term is required."}</p></div><span className="rounded-xl bg-blue-50 p-2 text-blue-700"><GraduationCap size={17} /></span></div>
+        <form action="/dashboard/results" method="get" className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+          <Field label="Assigned class and subject" htmlFor="results-course"><select id="results-course" name="course" required defaultValue={courseValue} disabled={!data.courses.length} className="field-control">
+            {data.courses.length ? data.courses.map((course) => <option key={`${course.classId}:${course.subjectId}`} value={`${course.classId}:${course.subjectId}`}>{course.className}{course.classStream ? ` · ${course.classStream}` : ""} — {course.subjectName}</option>) : <option value="">No class-subject assignments</option>}
+          </select></Field>
+          <button type="submit" disabled={!data.courses.length} className={buttonClassName("secondary", "min-h-10 px-4 text-xs")}><BookOpenCheck size={14} /> View course</button>
+        </form>
+      </section>
+
+      {data.courses.length > 0 && <section className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-sm font-bold text-navy-900">Assessments</h2><p className="mt-1 text-[11px] leading-5 text-slate-500">{data.assessments.length ? `${data.assessments.length} assessment${data.assessments.length === 1 ? "" : "s"} for this class, subject, and active term.` : "No assessment has been created for this course in the active term."}</p></div><CalendarDays size={18} className="text-blue-600" /></div>
+        <form action="/dashboard/results" method="get" className="mt-4 grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+          <input type="hidden" name="course" value={courseValue} />
+          <Field label="Select an assessment" htmlFor="results-assessment"><select id="results-assessment" name="assessmentId" defaultValue={data.selectedAssessment?.id ?? ""} className="field-control">
+            <option value="">Create a new assessment…</option>
+            {data.assessments.map((assessment) => <option key={assessment.id} value={assessment.id}>{assessment.title} · {formatGhanaDate(assessment.assessmentDate)} · max {assessment.maxScore} · {assessment.scoreCount} marks</option>)}
+          </select></Field>
+          <button type="submit" className={buttonClassName("secondary", "min-h-10 px-4 text-xs")}><FileText size={14} /> Open assessment</button>
+        </form>
+      </section>}
+
+      {data.courses.length > 0 && !data.selectedAssessment && <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
+        <div className="border-b border-slate-100 px-4 py-4 sm:px-6"><h2 className="text-sm font-bold text-navy-900">Create an assessment</h2><p className="mt-1 text-[11px] leading-5 text-slate-500">Use the assessment date, a short title, and the maximum mark set by your school. Maximum marks are limited to 1,000.</p></div>
+        <form onSubmit={createAssessment} className="grid gap-4 p-4 sm:grid-cols-2 sm:p-6">
+          <Field label="Assessment title" htmlFor="assessment-title" hint="For example: Mathematics quiz 1 or Term 1 examination."><input id="assessment-title" className="field-control" required minLength={2} maxLength={80} value={title} disabled={!canCreate || busy} onChange={(event) => setTitle(event.target.value)} placeholder="e.g. Mathematics quiz 1" /></Field>
+          <Field label="Maximum score" htmlFor="assessment-max-score" hint="Enter a value from 0.01 to 1,000, up to two decimal places."><input id="assessment-max-score" type="number" inputMode="decimal" min="0.01" max="1000" step="0.01" className="field-control" required value={maxScore} disabled={!canCreate || busy} onChange={(event) => setMaxScore(event.target.value)} /></Field>
+          <Field label="Assessment date" htmlFor="assessment-date" hint="The date must fall within the active term."><input id="assessment-date" type="date" min={data.activeTerm?.startsOn} max={data.activeTerm?.endsOn} className="field-control" required value={assessmentDate} disabled={!canCreate || busy} onChange={(event) => setAssessmentDate(event.target.value)} /></Field>
+          <div className="flex items-end justify-end"><button type="submit" disabled={!canCreate || busy || !title.trim() || !maxScore} className={buttonClassName("primary", "min-h-10 w-full px-4 text-xs sm:w-auto")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <FileText size={15} />} Create assessment</button></div>
+          <p className="sm:col-span-2 text-[10px] leading-5 text-slate-400">Assessment titles must be unique within a class, subject, and term. School-defined bands apply to each mark only; scores are not aggregated or published.</p>
+        </form>
+      </section>}
+
+      {data.selectedAssessment && <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-sm">
+        <div className="flex flex-col justify-between gap-3 border-b border-slate-100 px-4 py-4 sm:flex-row sm:items-center sm:px-6"><div><p className="eyebrow">{data.selectedAssessment.title}</p><h2 className="mt-1 text-sm font-bold text-navy-900">{data.courses.find((course) => course.classId === data.selectedClassId && course.subjectId === data.selectedSubjectId)?.className} · {data.courses.find((course) => course.classId === data.selectedClassId && course.subjectId === data.selectedSubjectId)?.subjectName}</h2><p className="mt-1 text-[11px] text-slate-500">{formatGhanaDate(data.selectedAssessment.assessmentDate, { weekday: "long", day: "numeric", month: "long", year: "numeric" })} · Max score {data.selectedAssessment.maxScore} · {data.selectedAssessment.scoreCount} marks already saved</p></div><div className="flex flex-wrap items-center gap-2"><a href={`/api/school/results/export?assessmentId=${encodeURIComponent(data.selectedAssessment.id)}`} className={buttonClassName("secondary", "min-h-9 px-3 text-[10px]")}><Download size={14} /> Export CSV</a><span className="inline-flex w-fit items-center gap-2 rounded-xl bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-700"><ClipboardCheck size={15} /> {data.gradeBands.length ? "Per-assessment grade" : "Raw scores; no grade scale"}</span></div></div>
+        {data.tooManyStudents ? <div className="m-4 rounded-xl border border-amber-200 bg-amber-50 p-5 text-center sm:m-6"><UsersRound className="mx-auto text-amber-700" size={26} /><h3 className="mt-3 text-sm font-bold text-amber-900">Roster exceeds the safe batch limit</h3><p className="mt-1 text-xs leading-5 text-amber-800">This class has more than 500 currently enrolled students. No marks are shown or saved until the roster is reviewed.</p></div>
+          : !data.students.length ? <div className="m-4 rounded-xl border border-dashed border-slate-200 bg-slate-50 p-7 text-center sm:m-6"><UsersRound className="mx-auto text-slate-300" size={25} /><h3 className="mt-3 text-sm font-bold text-slate-700">No active students on this assessment date</h3><p className="mt-1 text-xs leading-5 text-slate-500">Only currently active students enrolled in this class on the assessment date are listed.</p></div>
+            : <form onSubmit={saveScores} className="divide-y divide-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6"><p className="text-[11px] text-slate-500">{markedStudents.length} of {data.students.length} students have a score entered in this form.</p><p className="text-[10px] text-slate-400">Blank marks are not saved.</p></div>
+              {data.students.map((student, index) => <article key={student.id} className="grid gap-3 px-4 py-3.5 sm:grid-cols-[minmax(0,1fr)_180px] sm:items-center sm:px-6">
+                <div className="flex min-w-0 items-center gap-3"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-[10px] font-bold text-blue-700">{String(index + 1).padStart(2, "0")}</span><div className="min-w-0"><p className="truncate text-xs font-semibold text-slate-800">{student.fullName}</p><p className="mt-0.5 text-[10px] text-slate-400">{student.admissionNumber}</p></div></div>
+                <div><Field label={`Score out of ${selectedMaxScore}`} htmlFor={`score-${student.id}`} hint={student.score ? "Saved marks cannot be cleared; blank leaves this score unchanged." : "Blank means no score has been entered yet."}><input id={`score-${student.id}`} type="number" inputMode="decimal" min="0" max={selectedMaxScore} step="0.01" className="field-control min-h-9 py-2 text-xs" value={scores[student.id] ?? ""} disabled={busy || !canSaveScores} onChange={(event) => updateScore(student.id, event.target.value)} placeholder="Not entered" /></Field><GradePreview score={scores[student.id] ?? ""} maximum={selectedMaxScore} bands={data.gradeBands} /></div>
+              </article>)}
+              <div className="flex flex-col justify-between gap-3 border-t border-slate-100 bg-slate-50/70 px-4 py-4 sm:flex-row sm:items-center sm:px-6"><p className="max-w-2xl text-[10px] leading-5 text-slate-500">Marks and derived assessment grades are visible only to authorized school staff. A correction updates the mark and its grade; no term average or parent report is generated.</p><button type="submit" disabled={!canSaveScores || markedStudents.length === 0} className={buttonClassName("primary", "min-h-10 px-4 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <ClipboardCheck size={15} />} Save {markedStudents.length || "student"} mark{markedStudents.length === 1 ? "" : "s"}</button></div>
+            </form>}
+      </section>}
+    </div>
+  );
+}
+
+function Metric({ icon: Icon, label, value, tone }: { icon: typeof FileText; label: string; value: string; tone: string }) {
+  return <article className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-sm"><div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-medium text-slate-500">{label}</p><p className="mt-2 text-xl font-bold text-navy-900">{value}</p></div><span className={`flex h-9 w-9 items-center justify-center rounded-xl ${tone}`}><Icon size={17} /></span></div></article>;
+}
+
+function GradePreview({ score, maximum, bands }: { score: string; maximum: string; bands: ResultsWorkspaceData["gradeBands"] }) {
+  if (!score.trim() || !bands.length) return null;
+  let result: ReturnType<typeof calculateAssessmentGrade>;
+  try {
+    result = calculateAssessmentGrade(score, maximum, bands);
+  } catch {
+    return null;
+  }
+  if (!result) return null;
+  return <p className="mt-1.5 text-[10px] font-medium text-violet-700">Grade preview: {result.percentage}% · {result.gradeLabel ?? "No matching band"}</p>;
+}
