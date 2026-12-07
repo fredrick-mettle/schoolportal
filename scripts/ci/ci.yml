@@ -1,0 +1,110 @@
+# INSTALL THIS FILE AT .github/workflows/ci.yml
+#
+# It lives here because the GitHub App credential this repository is edited
+# through is not granted the `workflows` permission, and GitHub rejects any push
+# that creates or updates a file under .github/workflows/ without it:
+#
+#   ! [remote rejected] (refusing to allow a GitHub App to create or update
+#     workflow `.github/workflows/ci.yml` without `workflows` permission)
+#
+# To activate it, either grant that permission and let an agent move the file, or
+# run this yourself and commit the result:
+#
+#   mkdir -p .github/workflows && cp scripts/ci/ci.yml .github/workflows/ci.yml
+#
+# Nothing else in the repository depends on its location; see the "Continuous
+# integration" section of README.md.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only: this workflow only lints, types, tests and builds. It never
+# comments, publishes, or touches another repository.
+permissions:
+  contents: read
+
+# A new push to the same pull request supersedes the run in flight. Runs on
+# `main` are never cancelled, so the branch history stays complete.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # `prisma.config.ts` resolves the datasource URL when it loads, so every
+  # Prisma CLI invocation needs one — even `generate` and `validate`, which
+  # never open a connection. This URL is never dialled.
+  #
+  # There is deliberately no `services: postgres:` block here. The integration
+  # suites boot their own throwaway PostgreSQL server in-process (PGlite
+  # speaking the wire protocol — see `tests/helpers/app-database.ts`) and
+  # migrate it from `prisma/migrations`, so CI needs no database to provision,
+  # no credentials to hold, and no state to clean up between runs.
+  DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci?schema=public
+
+jobs:
+  verify:
+    name: Lint, types, tests, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          # Matches the local development runtime and `@types/node@^22`.
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        # Plain `npm ci`: the lockfile resolves without `--legacy-peer-deps`,
+        # and passing that flag here has previously dropped `vite` and broken
+        # the test runner.
+        run: npm ci --no-audit --no-fund
+
+      - name: Validate the Prisma schema
+        run: npx prisma validate
+
+      - name: Generate the Prisma client
+        # Every `tx.<model>` accessor and therefore every type in the app comes
+        # from this step. Skipping it does not make the build fail loudly — it
+        # makes `tsc` report a cascade of implicit-any errors and the database
+        # suites report as skipped, so it runs before both.
+        run: npx prisma generate
+
+      - name: Lint
+        run: npx eslint . --max-warnings=0
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: |
+          mkdir -p test-results
+          npx vitest run --reporter=default --reporter=json --outputFile.json=test-results/ci.json
+
+      - name: Assert that no test was skipped
+        # The database suites skip themselves rather than fail when no Prisma
+        # client has been generated, which is the right behaviour for a fresh
+        # clone but the wrong one for CI: a green run that silently exercised
+        # nothing would be worse than a red one. This step makes "56 skipped"
+        # impossible to merge.
+        run: node scripts/ci/check-test-results.mjs test-results/ci.json
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vitest-results
+          path: test-results/ci.json
+          if-no-files-found: ignore
+          retention-days: 14
