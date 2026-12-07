@@ -612,6 +612,150 @@ describe("PostgreSQL tenant isolation policies", () => {
     }
   });
 
+  it("keeps a school's recorded messages inside that school", async () => {
+    const db = await createMigratedDatabase();
+    const messageOne = "41414141-4141-4441-8441-414141414141";
+    const messageTwo = "42424242-4242-4442-8442-424242424242";
+    const resetLink = "43434343-4343-4443-8443-434343434343";
+    try {
+      // Written as the owner, the way an operator script would: one message per
+      // tenant, plus an account-level password reset that belongs to no school and
+      // carries a live credential.
+      await db.exec(`
+        INSERT INTO "NotificationOutbox"
+          ("id", "schoolId", "userId", "channel", "kind", "reference", "recipient", "body", "status", "provider", "link", "createdAt", "updatedAt") VALUES
+          ('${messageOne}', '${schoolOne}', '${userOne}', 'SMS', 'ANNOUNCEMENT', 'announcement:9:${userOne}', '+233201000001', 'Tenant One said this', 'RECORDED', 'record-only', NULL, now(), now()),
+          ('${messageTwo}', '${schoolTwo}', '${userTwo}', 'SMS', 'ABSENCE_ALERT', 'absence:9:2026-12-07', '+233201000002', 'Tenant Two said this', 'RECORDED', 'record-only', NULL, now(), now()),
+          ('${resetLink}', NULL, '${userTwo}', 'EMAIL', 'PASSWORD_RESET', NULL, 'user.two@example.test', 'A reset link', 'RECORDED', 'record-only', 'https://example.test/reset?token=secret', now(), now());
+      `);
+
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      // A school sees what it recorded — and not the other school's messages, and not
+      // an account-level reset link, which is the row in this table worth stealing.
+      const visible = await db.query<{ id: string; body: string }>(`SELECT "id", "body" FROM "NotificationOutbox" ORDER BY "id"`);
+      expect(visible.rows).toEqual([{ id: messageOne, body: "Tenant One said this" }]);
+
+      // Its own row can be written back to (that is how a delivery status is stored).
+      await db.exec(
+        `UPDATE "NotificationOutbox" SET "status" = 'SENT', "sentAt" = now(), "updatedAt" = now() WHERE "id" = '${messageOne}'`,
+      );
+      // Another school's row is not an error to update, it simply does not exist here.
+      await db.exec(`UPDATE "NotificationOutbox" SET "body" = 'rewritten from outside' WHERE "id" = '${messageTwo}'`);
+      await db.exec(`UPDATE "NotificationOutbox" SET "status" = 'SENT', "sentAt" = now(), "updatedAt" = now() WHERE "id" = '${resetLink}'`);
+      // There is no DELETE policy: a record of what a school said to a parent is not
+      // something the school can tidy up.
+      await db.exec(`DELETE FROM "NotificationOutbox"`);
+      // Committed, so the read-back below is of what a real session would have left
+      // behind rather than of a transaction that was rolled back.
+      await db.exec("COMMIT; RESET ROLE;");
+
+      const stored = await db.query<{ id: string; status: string; body: string }>(
+        `SELECT "id", "status", "body" FROM "NotificationOutbox" ORDER BY "id"`,
+      );
+      expect(stored.rows).toEqual([
+        { id: messageOne, status: "SENT", body: "Tenant One said this" },
+        { id: messageTwo, status: "RECORDED", body: "Tenant Two said this" },
+        { id: resetLink, status: "RECORDED", body: "A reset link" },
+      ]);
+
+      // Writing another school's message is refused outright rather than ignored.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(
+        db.exec(`
+          INSERT INTO "NotificationOutbox" ("id", "schoolId", "channel", "kind", "recipient", "body", "status", "provider", "createdAt", "updatedAt")
+          VALUES ('44444444-4444-4444-8444-444444444444', '${schoolTwo}', 'SMS', 'ANNOUNCEMENT', '+233201000002', 'Injected', 'RECORDED', 'record-only', now(), now());
+        `),
+      ).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // So is smuggling an account-level row out of a signed-in school session: a
+      // tenant that could write a NULL-school message could forge a reset link.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(
+        db.exec(`
+          INSERT INTO "NotificationOutbox" ("id", "schoolId", "userId", "channel", "kind", "recipient", "body", "status", "provider", "link", "createdAt", "updatedAt")
+          VALUES ('45454545-4545-4445-8445-454545454545', NULL, '${userTwo}', 'EMAIL', 'PASSWORD_RESET', 'user.two@example.test', 'Forged', 'RECORDED', 'record-only', 'https://example.test/reset?token=forged', now(), now());
+        `),
+      ).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // A verified platform context sees every recorded message: that is the operator
+      // console, and it is the only reader this table has outside a school.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.is_platform_admin', 'true', true);`);
+      const platform = await db.query<{ id: string }>(`SELECT "id" FROM "NotificationOutbox" ORDER BY "id"`);
+      expect(platform.rows.map((row) => row.id)).toEqual([messageOne, messageTwo, resetLink]);
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("lets a signed-out caller record an account message and write its delivery back", async () => {
+    const db = await createMigratedDatabase();
+    const resetLink = "46464646-4646-4446-8446-464646464646";
+    const schoolMessage = "48484848-4848-4448-8448-484848484848";
+    try {
+      // A school's own message, written as the owner, so the signed-out caller below
+      // has something it must not be able to reach.
+      await db.exec(`
+        INSERT INTO "NotificationOutbox"
+          ("id", "schoolId", "userId", "channel", "kind", "recipient", "body", "status", "provider", "createdAt", "updatedAt")
+        VALUES ('${schoolMessage}', '${schoolOne}', '${userOne}', 'SMS', 'ANNOUNCEMENT', '+233201000001', 'Tenant One said this', 'RECORDED', 'record-only', now(), now());
+      `);
+
+      // Password recovery runs with no tenant and no platform context: the caller is
+      // signed out, so neither GUC is set. It may write the row that carries its own
+      // reset link.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN;`);
+      await db.exec(`
+        INSERT INTO "NotificationOutbox"
+          ("id", "schoolId", "userId", "channel", "kind", "recipient", "subject", "body", "status", "provider", "link", "createdAt", "updatedAt")
+        VALUES ('${resetLink}', NULL, '${userOne}', 'EMAIL', 'PASSWORD_RESET', 'user.one@example.test', 'Reset your password', 'A reset link', 'RECORDED', 'record-only', 'https://example.test/reset?token=live', now(), now());
+      `);
+      // It cannot read the table: a signed-out request that could enumerate outbox
+      // rows could read back every live reset link, including ones it never wrote.
+      const beforeNaming = await db.query<{ id: string }>(`SELECT "id" FROM "NotificationOutbox"`);
+      expect(beforeNaming.rows).toEqual([]);
+
+      // Naming the row it just recorded is what makes the delivery write-back
+      // possible at all — an UPDATE has to be able to see the row it changes.
+      await db.exec(`SELECT set_config('app.account_message_id', '${resetLink}', true);`);
+      const named = await db.query<{ id: string }>(`SELECT "id" FROM "NotificationOutbox"`);
+      expect(named.rows).toEqual([{ id: resetLink }]);
+      await db.exec(
+        `UPDATE "NotificationOutbox" SET "status" = 'SENT', "sentAt" = now(), "updatedAt" = now() WHERE "id" = '${resetLink}'`,
+      );
+
+      // Pointing the same GUC at a school's message reaches nothing: the row has a
+      // school, so it is not an account-level row and no policy covers it here.
+      await db.exec(`SELECT set_config('app.account_message_id', '${schoolMessage}', true);`);
+      const borrowed = await db.query<{ id: string }>(`SELECT "id" FROM "NotificationOutbox"`);
+      expect(borrowed.rows).toEqual([]);
+      await db.exec(`UPDATE "NotificationOutbox" SET "body" = 'stolen', "status" = 'FAILED', "failureReason" = 'x', "updatedAt" = now()`);
+      await db.exec("COMMIT; RESET ROLE;");
+
+      const stored = await db.query<{ id: string; status: string; body: string }>(
+        `SELECT "id", "status", "body" FROM "NotificationOutbox" ORDER BY "id"`,
+      );
+      expect(stored.rows).toEqual([
+        { id: resetLink, status: "SENT", body: "A reset link" },
+        { id: schoolMessage, status: "RECORDED", body: "Tenant One said this" },
+      ]);
+
+      // Nor can a signed-out caller write a message into any school.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN;`);
+      await expect(
+        db.exec(`
+          INSERT INTO "NotificationOutbox" ("id", "schoolId", "channel", "kind", "recipient", "body", "status", "provider", "createdAt", "updatedAt")
+          VALUES ('47474747-4747-4447-8447-474747474747', '${schoolOne}', 'SMS', 'ANNOUNCEMENT', '+233201000001', 'Signed out', 'RECORDED', 'record-only', now(), now());
+        `),
+      ).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
   it("allows verified platform context to see platform-wide school summaries", async () => {
     const db = await createMigratedDatabase();
     try {

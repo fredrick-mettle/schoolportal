@@ -241,6 +241,104 @@ async function main() {
     check("a teacher still reaches the attendance screen", allowed.status === 200 && !turnedAway(allowed, "/unauthorized"));
   }
 
+  // ── Messages: what a school records, and who may record it ──────────────────
+  const messagesPage = await get(head.cookies, "/dashboard/messages");
+  check(
+    "the messages screen renders",
+    messagesPage.status === 200 && !turnedAway(messagesPage, "/unauthorized"),
+    `status ${messagesPage.status}`,
+  );
+  check("the sidebar links to the messages screen", /href="\/dashboard\/messages"/.test(overview.text));
+  check(
+    "the screen says a message is recorded rather than sent",
+    /No delivery provider is configured/.test(messagesPage.text),
+    messagesPage.text.length + " bytes",
+  );
+
+  if (READ_ONLY) {
+    skip("publishing an announcement and recording absence alerts", "--read-only was passed");
+  } else {
+    const notice = `Smoke notice ${Date.now().toString().slice(-6)}`;
+    const published = await send(head.cookies, "POST", "/api/school/messages/announcements", {
+      action: "publish-announcement",
+      title: notice,
+      body: "This is a smoke check. It records one message per member of staff and sends nothing.",
+      audience: "STAFF",
+    });
+    check("an announcement can be published through the API", published.status === 200, JSON.stringify(published.body).slice(0, 160));
+    check(
+      "the answer counts who was reached and says nothing was sent",
+      /Announcement recorded for \d+ members of staff\./.test(published.body.message ?? "") &&
+        /No provider is configured/.test(published.body.message ?? ""),
+      String(published.body.message ?? "").slice(0, 130),
+    );
+    check("the announcement appears on the school's own screen", (await get(head.cookies, "/dashboard/messages")).text.includes(notice));
+
+    // The demo register puts three pupils in Basic 3 over the alert threshold, so the
+    // first call of the day records three messages and every later call records none.
+    const alerted = await send(head.cookies, "POST", "/api/school/messages/absence-alerts", {
+      action: "record-absence-alerts",
+      classId: FIXTURES.classId,
+    });
+    check(
+      "absence alerts can be recorded for the class on the report",
+      alerted.status === 200 && (alerted.body.recorded > 0 || /already recorded/.test(alerted.body.message ?? "")),
+      JSON.stringify(alerted.body).slice(0, 160),
+    );
+    const alertedAgain = await send(head.cookies, "POST", "/api/school/messages/absence-alerts", {
+      action: "record-absence-alerts",
+      classId: FIXTURES.classId,
+    });
+    check(
+      "pressing the button again records nothing a second time",
+      alertedAgain.status === 200 && alertedAgain.body.recorded === 0,
+      `recorded ${alertedAgain.body.recorded}`,
+    );
+
+    const logged = await get(head.cookies, "/api/school/activity/export");
+    check("publishing reached the audit log", /Announcement published/.test(logged.text));
+    check(
+      "the alerts reached the audit log when there were any to record",
+      alerted.body.recorded === 0 || /Absence alerts recorded/.test(logged.text),
+    );
+
+    if (teacher.session.user?.id) {
+      const refusedPublish = await send(teacher.cookies, "POST", "/api/school/messages/announcements", {
+        action: "publish-announcement",
+        title: "Not a headteacher",
+        body: "A teacher must not be able to publish to every guardian in the school.",
+        audience: "GUARDIANS",
+      });
+      check(
+        "a teacher is refused the announcement publish",
+        refusedPublish.status === 403 && /leadership/i.test(refusedPublish.text),
+        `status ${refusedPublish.status}`,
+      );
+      const refusedAlerts = await send(teacher.cookies, "POST", "/api/school/messages/absence-alerts", {
+        action: "record-absence-alerts",
+        classId: FIXTURES.classId,
+      });
+      check("a teacher is refused the absence alerts", refusedAlerts.status === 403, `status ${refusedAlerts.status}`);
+      check("a teacher is kept out of the messages screen", turnedAway(await get(teacher.cookies, "/dashboard/messages"), "/unauthorized"));
+    }
+
+    if (SKIP_PLATFORM) {
+      skip("the platform console's view of school messages", "--skip-platform was passed");
+    } else {
+      const consoleSignIn = await signIn(accounts.platform);
+      if (consoleSignIn.session.user?.isPlatformAdmin) {
+        const announcements = await get(consoleSignIn.cookies, "/platform/notifications?kind=ANNOUNCEMENT");
+        check(
+          "the platform console can see what the school recorded",
+          announcements.status === 200 && /Announcement/.test(announcements.text),
+          `${announcements.text.length} bytes`,
+        );
+      } else {
+        skip("the platform console's view of school messages", `${accounts.platform} is not a Super Admin on this instance`);
+      }
+    }
+  }
+
   // ── Platform administrator ─────────────────────────────────────────────────
   if (SKIP_PLATFORM) {
     skip("platform checks", "--skip-platform was passed");

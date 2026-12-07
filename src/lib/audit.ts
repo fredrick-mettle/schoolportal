@@ -25,7 +25,7 @@ import { formatGhanaDate, formatGhs } from "@/lib/format";
  */
 
 /** Areas the log can be filtered by. Values are URL-safe; labels are not. */
-export const AUDIT_GROUPS = ["setup", "students", "attendance", "fees", "results", "exports", "access", "platform"] as const;
+export const AUDIT_GROUPS = ["setup", "students", "attendance", "fees", "results", "messages", "exports", "access", "platform"] as const;
 export type AuditGroup = (typeof AUDIT_GROUPS)[number];
 
 export const AUDIT_GROUP_LABELS: Record<AuditGroup, string> = {
@@ -34,6 +34,7 @@ export const AUDIT_GROUP_LABELS: Record<AuditGroup, string> = {
   attendance: "Attendance",
   fees: "Fees & payments",
   results: "Assessments & results",
+  messages: "Messages & alerts",
   exports: "Downloads & exports",
   access: "Sign-in & passwords",
   platform: "Platform administration",
@@ -114,6 +115,13 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   PASSWORD_RESET_REQUESTED: { label: "Password reset requested", group: "access" },
   PASSWORD_RESET_COMPLETED: { label: "Password reset completed", group: "access" },
 
+  // Messages a school sends. Nothing here proves delivery — on a deployment with
+  // no provider these are records of what the school asked to be said, which is
+  // why the entry counts the messages recorded rather than claiming they arrived.
+  ANNOUNCEMENT_PUBLISHED: { label: "Announcement published", group: "messages" },
+  ANNOUNCEMENT_ARCHIVED: { label: "Announcement withdrawn", group: "messages" },
+  ABSENCE_ALERTS_RECORDED: { label: "Absence alerts recorded", group: "messages" },
+
   // Platform administration (written to `PlatformAuditLog`)
   SCHOOL_ACTIVATED: { label: "School access restored", group: "platform" },
   SCHOOL_SUSPENDED: { label: "School access paused", group: "platform" },
@@ -135,6 +143,8 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   Student: "Pupil",
   User: "Account",
   NotificationOutbox: "Recorded message",
+  Announcement: "Announcement",
+  AbsenceAlert: "Absence alert",
   AttendanceSession: "Attendance register",
   FeeStructure: "Fee structure",
   StudentInvoice: "Invoice",

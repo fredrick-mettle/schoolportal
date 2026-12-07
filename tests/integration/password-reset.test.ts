@@ -786,7 +786,11 @@ describe.skipIf(!runSuite)("password recovery, end to end", () => {
       expect(outbox.normalizeOutboxFilters({ status: "recorded" }).filters.status).toBe("RECORDED");
       expect(outbox.normalizeOutboxFilters({ channel: "sms" }).filters.channel).toBe("SMS");
       expect(outbox.normalizeOutboxFilters({ kind: "PASSWORD_RESET" }).filters.kind).toBe("PASSWORD_RESET");
-      expect(outbox.normalizeOutboxFilters({ kind: "ABSENCE_ALERT" }).message).toMatch(/not a recognised kind of message/);
+      // The kinds a school produces are recognised; something else is refused with a
+      // message rather than silently applied as an empty filter.
+      expect(outbox.normalizeOutboxFilters({ kind: "ABSENCE_ALERT" }).filters.kind).toBe("ABSENCE_ALERT");
+      expect(outbox.normalizeOutboxFilters({ kind: "announcement" }).filters.kind).toBe("ANNOUNCEMENT");
+      expect(outbox.normalizeOutboxFilters({ kind: "BIRTHDAY" }).message).toMatch(/not a recognised kind of message/);
       expect(outbox.normalizeOutboxFilters({}).message).toBeNull();
     });
 

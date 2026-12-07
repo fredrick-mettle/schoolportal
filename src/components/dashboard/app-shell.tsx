@@ -17,7 +17,7 @@ const navigation = [
   { label: "Report cards", icon: ScrollText, href: "/dashboard/report-cards", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
   { label: "Activity log", icon: History, href: "/dashboard/activity", ready: true, adminOnly: true },
   { label: "Staff & classes", icon: BookOpenCheck, href: "#staff", ready: false, adminOnly: false },
-  { label: "Messages", icon: MessageCircleMore, href: "#messages", ready: false, adminOnly: false },
+  { label: "Messages", icon: MessageCircleMore, href: "/dashboard/messages", ready: true, adminOnly: true },
   { label: "Calendar", icon: CalendarDays, href: "#calendar", ready: false, adminOnly: false },
 ];
 
@@ -50,7 +50,7 @@ export function AppShell({
     if ("roles" in item && item.roles && !item.roles.some((role) => roles.includes(role))) return false;
     return true;
   });
-  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : pathname.startsWith("/dashboard/activity") ? "Activity log" : "Overview";
+  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : pathname.startsWith("/dashboard/activity") ? "Activity log" : pathname.startsWith("/dashboard/messages") ? "Messages" : "Overview";
 
   return (
     <div className="min-h-screen bg-[#f5f7fb]">

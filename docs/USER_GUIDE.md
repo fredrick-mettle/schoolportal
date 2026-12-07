@@ -1,4 +1,4 @@
-# SchoolDesk user guide — Phases 1–13
+# SchoolDesk user guide — Phases 1–15
 
 ## School administrator / headteacher
 
@@ -85,7 +85,33 @@ The school overview's attendance totals and seven-day chart update from saved at
 4. Choose **Print report** for a paper copy or **Download CSV** for a spreadsheet. The download contains the same numbers as the screen, plus an **on follow-up list** flag, and it includes no contact details except in the follow-up section described below.
 5. A class with more than 500 students is not shown on screen; the CSV export (up to 5,000 students) is the way to review a roster that large.
 
-**Absence follow-up list.** A School Admin or Headteacher can turn on absence alerts in **School setup → School profile**: choose the threshold in days (1–20; three days by default). When it is on, the term report lists every student whose recorded absences have reached that threshold, with their last absent day, the primary guardian's name and number, and whether consent is recorded — so the class teacher and office can follow up in their own process. SchoolDesk sends no SMS, WhatsApp, or email, and it does not record that a call was made; the list is a worklist inside the school, and the report says so. Teachers can read the list but cannot change the school threshold. Rosters, not registers, drive the list: a child with no mark on any day is reported as "no marks" rather than as absent.
+**Absence follow-up list.** A School Admin or Headteacher can turn on absence alerts in **School setup → School profile**: choose the threshold in days (1–20; three days by default). When it is on, the term report lists every student whose recorded absences have reached that threshold, with their last absent day, the primary guardian's name and number, and whether consent is recorded — so the class teacher and office can follow up in their own process. The list is a worklist inside the school, and the report says so. From **Messages** a School Admin or Headteacher can turn it into one recorded text per guardian — see [Publish an announcement and record absence alerts](#publish-an-announcement-and-record-absence-alerts) — but this deployment still sends nothing, so the office makes the call either way. Teachers can read the list but cannot change the school threshold. Rosters, not registers, drive the list: a child with no mark on any day is reported as "no marks" rather than as absent.
+
+### Publish an announcement and record absence alerts
+
+Open **Messages** in the school sidebar. Only a School Admin or Headteacher can open it; a Teacher sees the absence follow-up list on the term report but cannot message parents on the school's behalf.
+
+**Publish an announcement**
+
+1. Write a **Title** (up to 120 characters) and the **Message** itself (up to 480). The screen counts both as you type and estimates how many SMS segments the message will cost, because a long one is paid for twice.
+2. Choose the **Audience**. **Guardians** are texted on the number the office recorded against each pupil; **Staff** are emailed on the address they sign in with. Guardians can be sent as **SMS** or **WhatsApp**; staff are always emailed, since that is the only address the school holds for them.
+3. For guardians, choose a **Class** or leave it at **Whole school**. A class narrows the message to the guardians of pupils currently enrolled in it — it does not apply to staff, who are not organised by class.
+4. Choose **Publish announcement**. SchoolDesk records **one message per person**, and the answer says exactly what happened: how many people were reached, and how many contacts had no phone number or email address on file and so received nothing. That second number is the household somebody has to phone.
+5. Nothing is sent on this deployment. Every message is written to the notification outbox as *Recorded — not sent*, and a Super Admin hands it on from **Platform → Recorded messages** — the same way an initial password or a reset link is handed over today. Once a delivery provider is connected, the same publish sends instead, and the answer reports what was sent and what failed.
+6. The announcement appears under **Announcements** with its audience, class, message count, who published it and when. **Withdraw** marks it withdrawn: the messages already recorded are kept, because a record of what the school said is not something the school can tidy up.
+7. At most 400 messages are recorded by one action. A whole-school publish above that is refused with a message asking you to narrow it to one class.
+
+**Record absence alerts**
+
+1. Choose a **Class** and press **Record absence alerts**. SchoolDesk takes the pupils from the term report's own follow-up list — the ones whose recorded absences have reached the threshold the school set in **School setup → School profile** — so the alerts can never disagree with the report you were just reading.
+2. Each guardian receives one text naming the pupil and the class, the number of absent days this term, the last day marked absent, the school's own threshold, and one thing to do: contact the school office.
+3. Alerts are recorded **once per pupil per day**. Pressing the button again — or twice by accident in two tabs — records nothing new and tells you so, rather than texting a parent twice. The next day, a pupil still on the list is alerted again.
+4. Pupils on the list whose guardian has no phone number on file are counted in the answer and not messaged; the follow-up list on the term report shows who they are.
+5. **See the follow-up list first** links to the term report for that class. If absence alerts are switched off for the school, the button says so and records nothing — turn them on in **School setup**.
+
+**Read what the school has recorded.** Under **Recorded messages** the school sees its own copy of the outbox, newest first, 25 at a time: the kind of message, who it was for, the number or address it was recorded against, the channel, when, its status, and the full text. A message that failed carries the reason. This list is the school's own rows only; a Super Admin sees every school's under **Platform → Recorded messages**.
+
+Every publish, withdrawal and alert run is written to the **Activity log** as *Announcement published*, *Announcement withdrawn* or *Absence alerts recorded*, with the audience, channel, class, message count and contacts without a number.
 
 ### Enter marks and configure assessment grades
 
@@ -132,12 +158,12 @@ The school overview shows live student, teacher, attendance, and fee totals alre
 
 ### Hand over a recorded message
 
-Because no delivery provider is connected, a password reset link is written to the outbox as *recorded* and waits for a person.
+Because no delivery provider is connected, everything SchoolDesk wanted to say is written to the outbox as *recorded* and waits for a person: a password reset link, an announcement a school published to its guardians or staff, and the absence alerts it recorded.
 
 1. Open **Recorded messages** (`/platform/notifications`). The list is newest first and can be filtered by status, kind, channel, or free text (recipient, person, subject, provider reference).
-2. Find the message and check its link state: **Still usable**, **Already used or replaced**, **Expired**, or **Cannot be checked**. Do not hand over a link that is not still usable — ask the person to request a new one instead, which cancels the old one.
+2. Find the message. If it carries a link, check its state: **Still usable**, **Already used or replaced**, **Expired**, or **Cannot be checked**. Do not hand over a link that is not still usable — ask the person to request a new one instead, which cancels the old one.
 3. Choose **Hand over link**. The link and the full message text appear, with copy buttons. The list itself never shows them: a screen left open, a screenshot, or a browser cache should not be carrying live credentials.
-4. Send it through a channel the school trusts. Where the deployment has no `PASSWORD_RESET_BASE_URL` or `AUTH_URL`, the link is a path (`/reset-password?token=…`) and you must say which address it opens on.
+4. Send it through a channel the school trusts. Where the deployment has no `PASSWORD_RESET_BASE_URL` or `AUTH_URL`, the link is a path (`/reset-password?token=…`) and you must say which address it opens on. A school's announcements and absence alerts carry no link at all — only a recipient and the text — so handing one over means sending that text to that number or address; filter by kind to see one school's messages without the reset links among them.
 5. Every reveal is written to **System activity** against your account, so a handed-over link is always attributable to the person who handed it over.
 
 The current console does not bill schools or calculate platform revenue. It does not show individual student records.
@@ -148,12 +174,14 @@ The dashboard is finance-scoped: it shows recorded school-fee totals, discounts 
 
 ## Teacher
 
-Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and the complete weighted term average; teachers cannot change the grade scale. Teachers may set or change an assessment weight and finalize term results for their own class and subject, and may add the teacher remark on a finalized snapshot, but only school leadership may moderate or add headteacher comments, sign off, publish, or reopen finalized results. **Report cards** shows the finalized subjects assigned to you for printing or CSV export. **Attendance → Term report** shows the same classes you are assigned to for that term's academic year, including the absence follow-up list, and you may download its CSV; the alert threshold itself is set by school leadership. Parent sharing is not enabled.
+Teacher-only accounts see assigned classes and subjects and do not see school fee totals. Use **Attendance** to mark assigned classes and **Results** to enter marks for class/subject pairs assigned to you in the active academic year. When school leadership has configured grade bands, Results previews the derived grade for each assessment mark and the complete weighted term average; teachers cannot change the grade scale. Teachers may set or change an assessment weight and finalize term results for their own class and subject, and may add the teacher remark on a finalized snapshot, but only school leadership may moderate or add headteacher comments, sign off, publish, or reopen finalized results. **Report cards** shows the finalized subjects assigned to you for printing or CSV export. **Attendance → Term report** shows the same classes you are assigned to for that term's academic year, including the absence follow-up list, and you may download its CSV; the alert threshold itself is set by school leadership. **Messages** is closed to you — publishing to guardians and recording absence alerts are the headteacher's decisions — so a pupil on your follow-up list is one to raise with the office. Parent sharing is not enabled.
 
 ## Parent / guardian
 
-The parent OTP portal is not enabled. Parent sign-in, linked-child views, published reports, photographs, and SMS delivery are planned for later phases. A published result snapshot is a flag inside the school workspace only — it does not send or display anything to a family yet.
+The parent OTP portal is not enabled. Parent sign-in, linked-child views, published reports, and photographs are planned for later phases. A published result snapshot is a flag inside the school workspace only — it does not send or display anything to a family yet.
+
+A school can now record an announcement for its guardians, and an absence alert for the guardian of a pupil on its follow-up list, addressed to the phone number the office holds. **On this deployment nothing is delivered**: each message is recorded for an operator to hand over, so a family receives it only when a person passes it on. There is no reply path — a message says to contact the school office — and no published result or photograph is included in one.
 
 ## Demo data
 
-Demo records are marked with a **Demo data** badge. They are illustrative, not a real school's records. Seeded payment rows are fictional; no money moved, and no SMS or WhatsApp messages were sent.
+Demo records are marked with a **Demo data** badge. They are illustrative, not a real school's records. Seeded payment rows are fictional; no money moved, and no SMS or WhatsApp messages were sent. The demo workspace has absence alerts switched on with a three-day threshold, three pupils on Basic 3 A's follow-up list and one on Basic 4 A's, and 25 guardian contacts with phone numbers, so publishing an announcement or recording alerts on the preview produces real rows to look at — recorded, never sent.

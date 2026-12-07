@@ -150,7 +150,10 @@ describe("the link a deployment produces", () => {
 
 describe("the delivery seam, with nothing configured", () => {
   it("names the kinds of message the application can produce", () => {
-    expect([...NOTIFICATION_KINDS]).toEqual(["PASSWORD_RESET"]);
+    // `PASSWORD_RESET` is account-level: written for a person by a caller who is not
+    // signed in. The other two are a school's own messages about its own pupils and
+    // staff, and carry the workspace that lets that school read them back.
+    expect([...NOTIFICATION_KINDS]).toEqual(["PASSWORD_RESET", "ANNOUNCEMENT", "ABSENCE_ALERT"]);
     expect(RECORD_ONLY_PROVIDER_ID).toBe("record-only");
   });
 
