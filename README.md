@@ -48,3 +48,14 @@ npm run db:seed
 ```
 
 For Vercel and managed PostgreSQL setup, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Bulk import of students, guardians, results, and report cards, result notifications, the parent OTP portal, online payment integrations and provider-confirmed refunds, subscriptions and Super Admin billing, off-database (S3/CDN) photo storage, and production backup automation remain future work and are not presented as enabled features.
+
+## Tests
+
+`npm run test` runs two layers.
+
+- **Unit and SQL suites** (`tests/unit`, plus the PGlite integration suites) need no database server and no generated Prisma Client.
+- **Route-level write paths** (`tests/integration/write-paths.test.ts`) call the real `POST`/`GET` handlers — registration, setup, students, attendance, fees, results, and the three exports — against a throwaway PostgreSQL server. `tests/helpers/app-database.ts` starts it with `startPrismaDevServer` from `@prisma/dev` (PGlite speaking the wire protocol, in memory, on ports reserved at runtime) and applies every migration in `prisma/migrations`. Run `npm run db:generate` first: without a generated client the suite reports itself *skipped* rather than failing, because route handlers import `@prisma/client` at module scope.
+
+Two things that suite does not prove, both deliberate and both stated in the file: the session is faked (`getAuthContext` is replaced, since a real one needs a cookie jar and a NextAuth request context), and row-level security is inert because PGlite authenticates every connection as its own superuser, which PostgreSQL exempts from RLS. The policies are covered by `tests/integration/rls.test.ts` — which runs inside PGlite, where a superuser can `SET ROLE schooldesk_runtime` — and by the hosted preview database, where the application connects as an unprivileged role.
+
+No PostgreSQL of your own? `npx prisma dev` starts the same throwaway server for `npm run dev` and prints a `DATABASE_URL` for it. Where `binaries.prisma.sh` is unreachable, `npm run db:generate` still works with `PRISMA_SCHEMA_ENGINE_BINARY` pointed at any existing file: Prisma 7 ships the WASM query compiler inside the npm package, and only the CLI's eager fetch of the native schema engine — which `generate` does not use — needs bypassing.

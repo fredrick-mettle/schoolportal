@@ -1,0 +1,1277 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Prisma, PrismaClient } from "@prisma/client";
+import type { AuthContext } from "@/lib/auth/context";
+import { isPrismaClientGenerated, startAppDatabase, type AppDatabase } from "../helpers/app-database";
+
+/**
+ * Drives the school's **write paths through the route handlers that ship to
+ * production**, against a real PostgreSQL wire endpoint with the real migrations and
+ * the real Prisma Client.
+ *
+ * Everything below the session is genuine: `POST /api/schools/register` runs its own
+ * zod schema, Ghana phone normalization, bcrypt hashing and rate limiting; the school
+ * routes run their own role checks, same-origin guard, tenant transaction
+ * (`set_config('app.current_school_id', …)`), unique constraints, money checks and
+ * audit writes. Assertions read the database back through the application's own
+ * `withTenantContext`, so a row only counts as written if the code path that should
+ * see it can see it.
+ *
+ * Two things are not what production does, and both are deliberate:
+ *
+ * 1. **The session is faked.** `getAuthContext()` is replaced, because a real session
+ *    needs a cookie jar and a NextAuth request context that do not exist inside a test
+ *    runner. This suite therefore covers everything a signed-in member's request does,
+ *    not the credential check that admits them. Sign-in is covered by the digest and
+ *    membership assertions in `tests/integration/demo-seed.test.ts` and, in the
+ *    deployed preview, by a human.
+ * 2. **Row-level security is inert.** PGlite authenticates every connection as its
+ *    `postgres` superuser and PostgreSQL exempts superusers from RLS, so the policies
+ *    cannot fire here — see `tests/helpers/app-database.ts`. Isolation below is
+ *    asserted at the level the application controls (every query carries `schoolId`,
+ *    and a route rejects an id belonging to another school). The policies themselves
+ *    are covered by `tests/integration/rls.test.ts`, and a tripwire test here fails if
+ *    that ever stops being true.
+ *
+ * Skipped — not failed — when `@prisma/client` has not been generated, because route
+ * handlers import it at module scope. Run `npm run db:generate` first.
+ */
+
+const auth = vi.hoisted(() => ({ context: null as unknown }));
+
+vi.mock("@/lib/auth/context", () => ({
+  getAuthContext: async (): Promise<AuthContext | null> => auth.context as AuthContext | null,
+}));
+
+const ORIGIN = "http://localhost:3000";
+const ADMIN_PASSWORD = "Correct-Horse-99";
+const TEACHER_PASSWORD = "Temporary-Pass-99";
+
+/** A UTC `YYYY-MM-DD` key offset from today, so the suite never depends on the calendar. */
+function dayKey(offsetDays: number): string {
+  const now = new Date();
+  const day = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + offsetDays);
+  return new Date(day).toISOString().slice(0, 10);
+}
+
+type Json = Record<string, unknown>;
+type CallResult = { status: number; body: Json & { error?: string } };
+
+function post(pathname: string, payload: unknown, headers: Record<string, string> = {}): Request {
+  return new Request(`${ORIGIN}${pathname}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: ORIGIN, ...headers },
+    body: JSON.stringify(payload),
+  });
+}
+
+function get(pathname: string, headers: Record<string, string> = {}): Request {
+  return new Request(`${ORIGIN}${pathname}`, { method: "GET", headers: { origin: ORIGIN, ...headers } });
+}
+
+async function call(handler: (request: Request) => Promise<Response>, request: Request): Promise<CallResult> {
+  const response = await handler(request);
+  const text = await response.text();
+  let body: Json = {};
+  if (text) {
+    try {
+      body = JSON.parse(text) as Json;
+    } catch {
+      body = { text };
+    }
+  }
+  return { status: response.status, body };
+}
+
+/**
+ * Asserts a status code and, when it is wrong, shows what the route actually said.
+ * These handlers answer with one generic message per failure class, so the body is
+ * the only way to tell a validation rejection from a conflict — which is exactly the
+ * distinction a failing test needs.
+ */
+function expectStatus(result: CallResult, expected: number) {
+  expect(result.status, `route answered ${result.status} with ${JSON.stringify(result.body)}`).toBe(expected);
+}
+
+const runSuite = isPrismaClientGenerated();
+
+describe.skipIf(!runSuite)("school write paths, driven through the production route handlers", () => {
+  let database: AppDatabase;
+  /**
+   * A second client used only by the harness, for fixtures and global counts that no
+   * tenant is allowed to see. The application under test never touches it: it gets
+   * `process.env.DATABASE_URL` and builds its own client through `@/lib/db/prisma`.
+   */
+  let adminPrisma: PrismaClient;
+  let withTenantContext: typeof import("@/lib/tenancy/context").withTenantContext;
+
+  let registerRoute: typeof import("@/app/api/schools/register/route");
+  let setupRoute: typeof import("@/app/api/school/setup/route");
+  let studentsRoute: typeof import("@/app/api/school/students/route");
+  let attendanceRoute: typeof import("@/app/api/school/attendance/route");
+  let feesRoute: typeof import("@/app/api/school/fees/route");
+  let resultsRoute: typeof import("@/app/api/school/results/route");
+  let attendanceExportRoute: typeof import("@/app/api/school/attendance/export/route");
+  let feesExportRoute: typeof import("@/app/api/school/fees/export/route");
+
+  /** Ids discovered as the workspace is built, shared by the steps below in order. */
+  const school: Json = {};
+  const otherSchool: Json = {};
+
+  /** Reads through the app's own tenant transaction, exactly as a request would. */
+  async function inSchool<T>(schoolId: string, read: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    return withTenantContext(schoolId, read);
+  }
+
+  function signInAs(context: AuthContext | null) {
+    auth.context = context;
+  }
+
+  function memberContext(of: Json, roles: string[]) {
+    return {
+      kind: "school",
+      userId: of.userId,
+      schoolId: of.id,
+      schoolName: of.name,
+      slug: of.slug,
+      membershipId: of.membershipId,
+      roles,
+      isDemo: false,
+    } as unknown as AuthContext;
+  }
+
+  const adminContext = () => memberContext(school, ["SCHOOL_ADMIN"]);
+  const teacherContext = () => memberContext({ ...school, userId: school.teacherUserId, membershipId: school.teacherMembershipId }, ["TEACHER"]);
+  const otherAdminContext = () => memberContext(otherSchool, ["SCHOOL_ADMIN"]);
+
+  beforeAll(async () => {
+    database = await startAppDatabase();
+    process.env.DATABASE_URL = database.url;
+
+    const { PrismaClient: Client } = await import("@prisma/client");
+    const { PrismaPg } = await import("@prisma/adapter-pg");
+    adminPrisma = new Client({ adapter: new PrismaPg({ connectionString: database.url }) });
+    ({ withTenantContext } = await import("@/lib/tenancy/context"));
+
+    registerRoute = await import("@/app/api/schools/register/route");
+    setupRoute = await import("@/app/api/school/setup/route");
+    studentsRoute = await import("@/app/api/school/students/route");
+    attendanceRoute = await import("@/app/api/school/attendance/route");
+    feesRoute = await import("@/app/api/school/fees/route");
+    resultsRoute = await import("@/app/api/school/results/route");
+    attendanceExportRoute = await import("@/app/api/school/attendance/export/route");
+    feesExportRoute = await import("@/app/api/school/fees/export/route");
+  }, 240_000);
+
+  /**
+   * Each test starts from a known identity, so a failure part-way through one test
+   * cannot leak a teacher's session into the next.
+   */
+  beforeEach(() => {
+    signInAs(school.id ? adminContext() : null);
+  });
+
+  afterAll(async () => {
+    await adminPrisma?.$disconnect();
+    await database?.close();
+  });
+
+  it("applies every migration to a clean PostgreSQL server", () => {
+    expect(database.migrations.length).toBeGreaterThanOrEqual(7);
+    expect(database.migrations[database.migrations.length - 1]).toContain("phase12");
+  });
+
+  it("records that row-level security cannot fire in this harness", async () => {
+    const identity = await inSchool(String(school.id ?? randomUUID()), (tx) =>
+      tx.$queryRaw<Array<{ who: string; super: boolean }>>`
+        SELECT current_user AS who,
+               (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS super
+      `,
+    );
+
+    // If PGlite ever honours the role a client asks for, this fails — and the policy
+    // assertions that currently live in tests/integration/rls.test.ts belong here too.
+    expect(identity[0]?.super).toBe(true);
+    expect(identity[0]?.who).toBe("postgres");
+  });
+
+  describe("public registration", () => {
+    const validForm = {
+      schoolName: "St Marys Demonstration School",
+      adminName: "Ama Boateng",
+      email: "ama.admin@example.com",
+      phone: "0244000111",
+      password: ADMIN_PASSWORD,
+      privacyAccepted: true,
+    };
+
+    it("refuses a cross-origin registration and writes nothing", async () => {
+      const result = await call(
+        registerRoute.POST,
+        post("/api/schools/register", { ...validForm, schoolName: "Forged Origin School" }, { origin: "https://evil.example" }),
+      );
+
+      expectStatus(result, 403);
+      expect(result.body.error).toMatch(/cross-origin/i);
+      // `User` is exempt from row-level security, so this is a genuine global count.
+      expect(await adminPrisma.user.count()).toBe(0);
+    });
+
+    it("refuses a registration without privacy consent", async () => {
+      const result = await call(
+        registerRoute.POST,
+        post("/api/schools/register", { ...validForm, privacyAccepted: false }, { "x-forwarded-for": "203.0.113.40" }),
+      );
+
+      expectStatus(result, 400);
+      expect(await adminPrisma.user.count()).toBe(0);
+    });
+
+    it("creates a whole workspace from one public form", async () => {
+      const result = await call(
+        registerRoute.POST,
+        post("/api/schools/register", validForm, { "x-forwarded-for": "203.0.113.11" }),
+      );
+
+      expectStatus(result, 201);
+      const slug = String(result.body.schoolCode ?? "");
+      expect(slug.length).toBeGreaterThan(0);
+
+      const created = await adminPrisma.school.findFirst({ where: { slug } });
+      expect(created?.id).toBeTruthy();
+      school.id = created?.id;
+      school.name = created?.name;
+      school.slug = created?.slug;
+
+      const rows = await inSchool(String(school.id), async (tx) => ({
+        user: await tx.user.findUnique({ where: { email: validForm.email } }),
+        memberships: await tx.schoolMembership.findMany({ where: { schoolId: String(school.id) } }),
+        roles: await tx.schoolMembershipRole.findMany({ where: { schoolId: String(school.id) } }),
+        settings: await tx.schoolSettings.findUnique({ where: { schoolId: String(school.id) } }),
+        audit: await tx.schoolAuditLog.findMany({ where: { schoolId: String(school.id) } }),
+      }));
+
+      school.userId = rows.user?.id;
+      school.membershipId = rows.memberships[0]?.id;
+
+      expect(created?.status).toBe("ACTIVE");
+      expect(created?.timezone).toBe("Africa/Accra");
+      // A Ghana number typed as `0244000111` is stored in canonical E.164 form.
+      expect(rows.user?.phoneE164).toBe("+233244000111");
+      expect(rows.user?.passwordHash?.startsWith("$2b$12$")).toBe(true);
+      expect(rows.user?.privacyConsentAt).toBeInstanceOf(Date);
+      expect(rows.memberships).toHaveLength(1);
+      expect(rows.memberships[0]?.status).toBe("ACTIVE");
+      expect(rows.roles.map((role) => role.role)).toEqual(["SCHOOL_ADMIN"]);
+      expect(rows.settings?.attendanceLockDays).toBe(3);
+      expect(rows.settings?.absenceAlertsEnabled).toBe(false);
+      expect(rows.audit.map((entry) => entry.action)).toContain("SCHOOL_REGISTERED");
+    });
+
+    it("refuses to register the same email twice", async () => {
+      const result = await call(
+        registerRoute.POST,
+        post(
+          "/api/schools/register",
+          { ...validForm, schoolName: "Duplicate Email School", phone: "0244000112" },
+          { "x-forwarded-for": "203.0.113.12" },
+        ),
+      );
+
+      expectStatus(result, 409);
+      expect(await adminPrisma.user.count()).toBe(1);
+    });
+
+    it("rejects a phone number that is not Ghanaian", async () => {
+      const result = await call(
+        registerRoute.POST,
+        post(
+          "/api/schools/register",
+          { ...validForm, schoolName: "Foreign Phone School", email: "foreign@example.com", phone: "+12025550123" },
+          { "x-forwarded-for": "203.0.113.13" },
+        ),
+      );
+
+      expectStatus(result, 400);
+      expect(result.body.error).toMatch(/ghana/i);
+      expect(await adminPrisma.user.count()).toBe(1);
+    });
+  });
+
+  describe("school setup", () => {
+    it("saves the school profile into the school's settings", async () => {
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "save-profile",
+        schoolName: "St Marys Demonstration School",
+        address: "Akosua Road, Greater Accra",
+        phone: "0302000111",
+        motto: "Service and Learning",
+        headteacherName: "Grace Owusu",
+      }));
+
+      expectStatus(result, 200);
+      const settings = await inSchool(String(school.id), (tx) =>
+        tx.schoolSettings.findUnique({ where: { schoolId: String(school.id) } }),
+      );
+      expect(settings?.motto).toBe("Service and Learning");
+      expect(settings?.headteacherName).toBe("Grace Owusu");
+      expect(settings?.address).toBe("Akosua Road, Greater Accra");
+      expect(settings?.phone).toBe("+233302000111");
+    });
+
+    it("creates and activates the academic year and the current term", async () => {
+      const year = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-year",
+        name: "2026/2027",
+        startsOn: dayKey(-90),
+        endsOn: dayKey(180),
+      }));
+      expectStatus(year, 200);
+
+      const createdYear = await inSchool(String(school.id), (tx) =>
+        tx.academicYear.findFirst({ where: { schoolId: String(school.id) } }),
+      );
+      school.yearId = createdYear?.id;
+      expect(school.yearId).toBeTruthy();
+
+      const term = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-term",
+        academicYearId: school.yearId,
+        termNumber: 1,
+        startsOn: dayKey(-30),
+        endsOn: dayKey(60),
+      }));
+      expectStatus(term, 200);
+
+      const createdTerm = await inSchool(String(school.id), (tx) =>
+        tx.term.findFirst({ where: { schoolId: String(school.id) } }),
+      );
+      school.termId = createdTerm?.id;
+      expect(school.termId).toBeTruthy();
+      // A newly created term is planned until a member of staff activates it.
+      expect(createdTerm?.status).toBe("PLANNED");
+
+      const activate = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "activate-term",
+        termId: school.termId,
+      }));
+      expectStatus(activate, 200);
+
+      const rows = await inSchool(String(school.id), async (tx) => ({
+        term: await tx.term.findUnique({ where: { id: String(school.termId), schoolId: String(school.id) } }),
+        year: await tx.academicYear.findUnique({ where: { id: String(school.yearId), schoolId: String(school.id) } }),
+      }));
+      expect(rows.term?.status).toBe("ACTIVE");
+      expect(rows.year?.status).toBe("ACTIVE");
+      // The term window has to contain today or attendance and results refuse to open.
+      expect(rows.term?.startsOn.getTime()).toBeLessThanOrEqual(Date.now());
+      expect(rows.term?.endsOn.getTime()).toBeGreaterThanOrEqual(Date.now());
+    });
+
+    it("refuses a term that ends before it starts", async () => {
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-term",
+        academicYearId: school.yearId,
+        termNumber: 2,
+        startsOn: dayKey(40),
+        endsOn: dayKey(10),
+      }));
+
+      expectStatus(result, 400);
+      expect(result.body.error).toMatch(/end date/i);
+      const terms = await inSchool(String(school.id), (tx) => tx.term.count({ where: { schoolId: String(school.id) } }));
+      expect(terms).toBe(1);
+    });
+
+    it("creates the class, the subject, and turns absence alerts on", async () => {
+      const klass = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-class",
+        name: "Basic 3 A",
+        level: 3,
+        stream: "",
+      }));
+      expectStatus(klass, 200);
+
+      const subject = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-subject",
+        name: "Mathematics",
+        code: "MATH",
+      }));
+      expectStatus(subject, 200);
+
+      const alerts = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "save-absence-alerts",
+        absenceAlertsEnabled: true,
+        absenceAlertDays: 2,
+      }));
+      expectStatus(alerts, 200);
+
+      const rows = await inSchool(String(school.id), async (tx) => ({
+        klass: await tx.schoolClass.findFirst({ where: { schoolId: String(school.id), name: "Basic 3 A" } }),
+        subject: await tx.subject.findFirst({ where: { schoolId: String(school.id) } }),
+        settings: await tx.schoolSettings.findUnique({ where: { schoolId: String(school.id) } }),
+      }));
+      school.classId = rows.klass?.id;
+      school.subjectId = rows.subject?.id;
+
+      expect(rows.klass?.isActive).toBe(true);
+      expect(rows.subject?.code).toBe("MATH");
+      expect(rows.settings?.absenceAlertsEnabled).toBe(true);
+      expect(rows.settings?.absenceAlertDays).toBe(2);
+    });
+
+    it("refuses an absence alert threshold outside the allowed range", async () => {
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "save-absence-alerts",
+        absenceAlertsEnabled: true,
+        absenceAlertDays: 99,
+      }));
+
+      expectStatus(result, 400);
+      const settings = await inSchool(String(school.id), (tx) =>
+        tx.schoolSettings.findUnique({ where: { schoolId: String(school.id) } }),
+      );
+      expect(settings?.absenceAlertDays).toBe(2);
+    });
+
+    it("refuses a duplicate class name", async () => {
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-class",
+        name: "Basic 3 A",
+        level: 3,
+        stream: "",
+      }));
+
+      expectStatus(result, 409);
+      expect(JSON.stringify(result.body)).not.toMatch(/route\.ts|tx\.|prisma|invocation/i);
+    });
+
+    it("creates a teacher account that must change its initial password", async () => {
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-teacher",
+        fullName: "Kwame Mensah",
+        email: "kwame.teacher@example.com",
+        phone: "0244000222",
+        staffNumber: "STF-01",
+        jobTitle: "Class Teacher",
+        initialPassword: TEACHER_PASSWORD,
+      }));
+      expectStatus(result, 200);
+
+      const rows = await inSchool(String(school.id), async (tx) => {
+        const profile = await tx.teacherProfile.findFirst({ where: { schoolId: String(school.id) } });
+        const user = await tx.user.findUnique({ where: { email: "kwame.teacher@example.com" } });
+        const membership = user
+          ? await tx.schoolMembership.findFirst({ where: { schoolId: String(school.id), userId: user.id } })
+          : null;
+        const roles = membership
+          ? await tx.schoolMembershipRole.findMany({ where: { schoolId: String(school.id), membershipId: membership.id } })
+          : [];
+        return { profile, user, membership, roles };
+      });
+
+      school.teacherProfileId = rows.profile?.id;
+      school.teacherUserId = rows.user?.id;
+      school.teacherMembershipId = rows.membership?.id;
+
+      expect(rows.profile?.id).toBeTruthy();
+      expect(rows.user?.mustChangePassword).toBe(true);
+      expect(rows.user?.phoneE164).toBe("+233244000222");
+      expect(rows.membership?.status).toBe("ACTIVE");
+      expect(rows.roles.map((role) => role.role)).toEqual(["TEACHER"]);
+    });
+
+    it("assigns the teacher to the class and subject", async () => {
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "assign-teacher",
+        classId: school.classId,
+        subjectId: school.subjectId,
+        teacherProfileId: school.teacherProfileId,
+        academicYearId: school.yearId,
+      }));
+      expectStatus(result, 200);
+
+      const assignment = await inSchool(String(school.id), (tx) =>
+        tx.classSubjectAssignment.findFirst({ where: { schoolId: String(school.id) } }),
+      );
+      expect(assignment?.classId).toBe(school.classId);
+      expect(assignment?.subjectId).toBe(school.subjectId);
+    });
+
+    it("refuses a teacher who tries to change school setup", async () => {
+      signInAs(teacherContext());
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-class",
+        name: "Basic 9 Z",
+        level: 9,
+        stream: "",
+      }));
+
+      expectStatus(result, 403);
+      const classes = await inSchool(String(school.id), (tx) => tx.schoolClass.count({ where: { schoolId: String(school.id) } }));
+      expect(classes).toBe(1);
+    });
+
+    it("refuses an anonymous request", async () => {
+      signInAs(null);
+      const result = await call(setupRoute.POST, post("/api/school/setup", { action: "save-profile", schoolName: "Anonymous" }));
+      expectStatus(result, 401);
+    });
+  });
+
+  describe("student records", () => {
+    it("creates a student with two guardians and exactly one primary contact", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", {
+        action: "create-student",
+        admissionNumber: "adm-2026-001",
+        fullName: "Akosua Darko",
+        dateOfBirth: "2016-05-04",
+        gender: "FEMALE",
+        classId: school.classId,
+        academicYearId: school.yearId,
+        startsOn: dayKey(-20),
+        guardians: [
+          { fullName: "Yaw Darko", phone: "0244000333", relationship: "Father", isPrimary: true },
+          { fullName: "Adjoa Darko", phone: "0244000444", email: "", relationship: "Mother", isPrimary: false },
+        ],
+      }));
+
+      expectStatus(result, 201);
+
+      const rows = await inSchool(String(school.id), async (tx) => {
+        const student = await tx.student.findFirst({
+          where: { schoolId: String(school.id), admissionNumber: "ADM-2026-001" },
+        });
+        if (!student) return { student: null, enrollments: [], guardians: [], parents: [] };
+        return {
+          student,
+          enrollments: await tx.studentEnrollment.findMany({ where: { schoolId: String(school.id), studentId: student.id } }),
+          guardians: await tx.studentGuardian.findMany({ where: { schoolId: String(school.id), studentId: student.id } }),
+          parents: await tx.parentProfile.findMany({ where: { schoolId: String(school.id) } }),
+        };
+      });
+
+      school.studentId = rows.student?.id;
+      expect(school.studentId).toBeTruthy();
+
+      // The admission number is normalized to upper case by the schema itself.
+      expect(rows.student?.admissionNumber).toBe("ADM-2026-001");
+      expect(rows.student?.fullName).toBe("Akosua Darko");
+      expect(rows.student?.status).toBe("ACTIVE");
+      expect(rows.student?.consentCollectedAt).toBeNull();
+      expect(rows.enrollments).toHaveLength(1);
+      expect(rows.enrollments[0]?.status).toBe("ACTIVE");
+      expect(rows.enrollments[0]?.classId).toBe(school.classId);
+      expect(rows.guardians).toHaveLength(2);
+      expect(rows.guardians.filter((link) => link.isPrimary)).toHaveLength(1);
+      // Invited guardian accounts exist but cannot sign in.
+      expect(rows.parents.length).toBeGreaterThanOrEqual(2);
+      const invited = await inSchool(String(school.id), (tx) =>
+        tx.user.findMany({ where: { phoneE164: { in: ["+233244000333", "+233244000444"] } } }),
+      );
+      expect(invited.every((user) => user.passwordHash === null)).toBe(true);
+    });
+
+    it("creates a second student so batches have more than one row", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", {
+        action: "create-student",
+        admissionNumber: "adm-2026-002",
+        fullName: "Kofi Darko",
+        dateOfBirth: "2017-02-11",
+        gender: "MALE",
+        classId: school.classId,
+        academicYearId: school.yearId,
+        startsOn: dayKey(-20),
+        // The same father, already an invited account: the link must be reused.
+        guardians: [{ fullName: "Yaw Darko", phone: "0244000333", relationship: "Father", isPrimary: true }],
+      }));
+
+      expectStatus(result, 201);
+      const student = await inSchool(String(school.id), (tx) =>
+        tx.student.findFirst({ where: { schoolId: String(school.id), admissionNumber: "ADM-2026-002" } }),
+      );
+      school.secondStudentId = student?.id;
+      expect(school.secondStudentId).toBeTruthy();
+
+      const parents = await inSchool(String(school.id), (tx) =>
+        tx.parentProfile.count({ where: { schoolId: String(school.id) } }),
+      );
+      expect(parents).toBe(2);
+    });
+
+    it("refuses a duplicate admission number", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", {
+        action: "create-student",
+        admissionNumber: "ADM-2026-001",
+        fullName: "Impostor Pupil",
+        gender: "UNSPECIFIED",
+        classId: school.classId,
+        academicYearId: school.yearId,
+        startsOn: dayKey(-1),
+        guardians: [],
+      }));
+
+      expectStatus(result, 409);
+      expect(result.body.error).toMatch(/already exists/i);
+      // A Prisma 7 message quotes the source lines around the failing call. None of that
+      // may reach a browser: it names server files and reproduces the query.
+      expect(JSON.stringify(result.body)).not.toMatch(/route\.ts|tx\.|prisma|invocation/i);
+      const count = await inSchool(String(school.id), (tx) =>
+        tx.student.count({ where: { schoolId: String(school.id), admissionNumber: "ADM-2026-001" } }),
+      );
+      expect(count).toBe(1);
+    });
+
+    it("refuses two primary guardians on one student", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", {
+        action: "create-student",
+        admissionNumber: "adm-2026-003",
+        fullName: "Two Primaries",
+        gender: "UNSPECIFIED",
+        classId: school.classId,
+        academicYearId: school.yearId,
+        startsOn: dayKey(-1),
+        guardians: [
+          { fullName: "First Parent", phone: "0244000555", relationship: "Father", isPrimary: true },
+          { fullName: "Second Parent", phone: "0244000666", relationship: "Mother", isPrimary: true },
+        ],
+      }));
+
+      expectStatus(result, 400);
+      expect(result.body.error).toMatch(/exactly one primary/i);
+    });
+
+    it("records a guardian consent decision", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", {
+        action: "save-consent",
+        studentId: school.studentId,
+        consentMethod: "SIGNED_FORM",
+        consentCollectedAt: dayKey(-5),
+        consentReference: "FORM-12",
+      }));
+      expectStatus(result, 200);
+
+      const student = await inSchool(String(school.id), (tx) =>
+        tx.student.findUnique({ where: { id: String(school.studentId), schoolId: String(school.id) } }),
+      );
+      expect(student?.consentCollectedAt).toBeInstanceOf(Date);
+      expect(student?.consentMethod).toBe("SIGNED_FORM");
+      expect(student?.consentReference).toBe("FORM-12");
+    });
+
+    it("refuses a consent date in the future", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", {
+        action: "save-consent",
+        studentId: school.secondStudentId,
+        consentMethod: "VERBAL",
+        consentCollectedAt: dayKey(3),
+      }));
+
+      expectStatus(result, 400);
+      const student = await inSchool(String(school.id), (tx) =>
+        tx.student.findUnique({ where: { id: String(school.secondStudentId), schoolId: String(school.id) } }),
+      );
+      expect(student?.consentCollectedAt).toBeNull();
+    });
+
+    it("adds a third guardian without disturbing the primary contact", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", {
+        action: "save-guardian",
+        studentId: school.studentId,
+        fullName: "Nana Darko",
+        phone: "0244000777",
+        relationship: "Grandmother",
+        isPrimary: false,
+      }));
+      expectStatus(result, 200);
+
+      const links = await inSchool(String(school.id), (tx) =>
+        tx.studentGuardian.findMany({ where: { schoolId: String(school.id), studentId: String(school.studentId) } }),
+      );
+      expect(links).toHaveLength(3);
+      expect(links.filter((link) => link.isPrimary)).toHaveLength(1);
+    });
+
+    it("finds a student by search term", async () => {
+      const result = await call(studentsRoute.POST, post("/api/school/students", { action: "search-students", query: "akosua" }));
+      expectStatus(result, 200);
+      expect(JSON.stringify(result.body)).toContain("ADM-2026-001");
+      expect(JSON.stringify(result.body)).not.toContain("ADM-2026-002");
+    });
+
+    it("refuses a teacher in the student directory", async () => {
+      signInAs(teacherContext());
+      const result = await call(studentsRoute.POST, post("/api/school/students", { action: "search-students", query: "akosua" }));
+      expectStatus(result, 403);
+    });
+  });
+
+  describe("daily attendance", () => {
+    it("saves a register as the assigned teacher", async () => {
+      signInAs(teacherContext());
+      const result = await call(attendanceRoute.POST, post("/api/school/attendance", {
+        action: "save-attendance",
+        classId: school.classId,
+        attendanceDate: dayKey(0),
+        records: [
+          { studentId: school.studentId, status: "PRESENT", note: "" },
+          { studentId: school.secondStudentId, status: "ABSENT", note: "No message from home" },
+        ],
+      }));
+
+      expectStatus(result, 200);
+
+      const marks = await inSchool(String(school.id), (tx) =>
+        tx.attendanceRecord.findMany({ where: { schoolId: String(school.id), classId: String(school.classId) } }),
+      );
+      expect(marks).toHaveLength(2);
+      expect(marks.map((mark) => mark.status).sort()).toEqual(["ABSENT", "PRESENT"]);
+      const absent = marks.find((mark) => mark.status === "ABSENT");
+      expect(absent?.note).toBe("No message from home");
+      expect(absent?.studentId).toBe(school.secondStudentId);
+    });
+
+    it("re-saves the same day instead of duplicating it", async () => {
+      const result = await call(attendanceRoute.POST, post("/api/school/attendance", {
+        action: "save-attendance",
+        classId: school.classId,
+        attendanceDate: dayKey(0),
+        records: [{ studentId: school.secondStudentId, status: "LATE", note: "" }],
+      }));
+      expectStatus(result, 200);
+
+      const marks = await inSchool(String(school.id), (tx) =>
+        tx.attendanceRecord.findMany({ where: { schoolId: String(school.id), classId: String(school.classId) } }),
+      );
+      // A partial save leaves the pupil who was not mentioned untouched.
+      expect(marks).toHaveLength(2);
+      expect(marks.map((mark) => mark.status).sort()).toEqual(["LATE", "PRESENT"]);
+    });
+
+    it("refuses a date outside the attendance lock window and writes nothing", async () => {
+      const lockedDate = dayKey(-10);
+      const result = await call(attendanceRoute.POST, post("/api/school/attendance", {
+        action: "save-attendance",
+        classId: school.classId,
+        attendanceDate: lockedDate,
+        records: [{ studentId: school.studentId, status: "PRESENT", note: "" }],
+      }));
+
+      expect(result.status, JSON.stringify(result.body)).toBeGreaterThanOrEqual(400);
+      expect(result.body.error).toBeTruthy();
+      const marks = await inSchool(String(school.id), (tx) =>
+        tx.attendanceRecord.count({
+          where: { schoolId: String(school.id), attendanceDate: new Date(`${lockedDate}T00:00:00.000Z`) },
+        }),
+      );
+      expect(marks).toBe(0);
+    });
+
+    it("refuses a teacher who is not assigned to the class", async () => {
+      const otherClass = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-class",
+        name: "Basic 4 A",
+        level: 4,
+        stream: "",
+      }));
+      expectStatus(otherClass, 200);
+      const created = await inSchool(String(school.id), (tx) =>
+        tx.schoolClass.findFirst({ where: { schoolId: String(school.id), name: "Basic 4 A" } }),
+      );
+      expect(created?.id).toBeTruthy();
+
+      signInAs(teacherContext());
+      const result = await call(attendanceRoute.POST, post("/api/school/attendance", {
+        action: "save-attendance",
+        classId: created?.id,
+        attendanceDate: dayKey(0),
+        records: [{ studentId: school.studentId, status: "PRESENT", note: "" }],
+      }));
+
+      expectStatus(result, 403);
+    });
+  });
+
+  describe("fees, invoices, and receipts", () => {
+    it("creates a fee structure whose required items total correctly", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "create-fee-structure",
+        classId: school.classId,
+        termId: school.termId,
+        name: "Michaelmas fees",
+        items: [
+          { name: "Tuition", amount: "350.00", isOptional: false },
+          { name: "PTA Levy", amount: "20.00", isOptional: false },
+          { name: "Sports Kit", amount: "45.00", isOptional: true },
+        ],
+      }));
+
+      expectStatus(result, 201);
+
+      const rows = await inSchool(String(school.id), async (tx) => {
+        const structure = await tx.feeStructure.findFirst({ where: { schoolId: String(school.id) } });
+        const items = structure
+          ? await tx.feeStructureItem.findMany({ where: { schoolId: String(school.id), feeStructureId: structure.id } })
+          : [];
+        return { structure, items };
+      });
+      school.structureId = rows.structure?.id;
+
+      expect(rows.items).toHaveLength(3);
+      const required = rows.items.filter((item) => !item.isOptional).reduce((total, item) => total + Number(item.amount), 0);
+      expect(required).toBe(370);
+    });
+
+    it("refuses a structure made only of optional items", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "create-fee-structure",
+        classId: school.classId,
+        termId: school.termId,
+        name: "Optional only",
+        items: [{ name: "Club Fee", amount: "10.00", isOptional: true }],
+      }));
+
+      expectStatus(result, 400);
+      expect(result.body.error).toMatch(/at least one required/i);
+      const structures = await inSchool(String(school.id), (tx) => tx.feeStructure.count({ where: { schoolId: String(school.id) } }));
+      expect(structures).toBe(1);
+    });
+
+    it("generates one invoice per enrolled student, from required items only", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "generate-invoices",
+        structureId: school.structureId,
+        dueDate: dayKey(30),
+      }));
+      expectStatus(result, 200);
+
+      const rows = await inSchool(String(school.id), async (tx) => ({
+        invoices: await tx.studentInvoice.findMany({ where: { schoolId: String(school.id) }, orderBy: { createdAt: "asc" } }),
+        lines: await tx.invoiceLineItem.findMany({ where: { schoolId: String(school.id) } }),
+      }));
+      school.invoiceId = rows.invoices[0]?.id;
+      school.secondInvoiceId = rows.invoices[1]?.id;
+      school.invoiceNumber = rows.invoices[0]?.invoiceNumber;
+
+      expect(rows.invoices).toHaveLength(2);
+      for (const invoice of rows.invoices) {
+        expect(Number(invoice.totalAmount)).toBe(370);
+        expect(Number(invoice.amountPaid)).toBe(0);
+        expect(invoice.status).toBe("UNPAID");
+        expect(invoice.invoiceNumber).toBeTruthy();
+      }
+      // Two required items per invoice; the optional sports kit is never billed.
+      expect(rows.lines).toHaveLength(4);
+      expect(rows.lines.filter((line) => line.name === "Sports Kit")).toHaveLength(0);
+    });
+
+    it("is idempotent: generating again adds no invoices", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "generate-invoices",
+        structureId: school.structureId,
+      }));
+      expectStatus(result, 200);
+      const invoices = await inSchool(String(school.id), (tx) =>
+        tx.studentInvoice.count({ where: { schoolId: String(school.id) } }),
+      );
+      expect(invoices).toBe(2);
+    });
+
+    it("records a partial receipt, then settles the invoice", async () => {
+      const partial = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "record-payment",
+        requestId: randomUUID(),
+        invoiceId: school.invoiceId,
+        amount: "200.00",
+        method: "CASH",
+      }));
+      expectStatus(partial, 200);
+
+      const afterPartial = await inSchool(String(school.id), (tx) =>
+        tx.studentInvoice.findUnique({ where: { id: String(school.invoiceId), schoolId: String(school.id) } }),
+      );
+      expect(afterPartial?.status).toBe("PARTIAL");
+      expect(Number(afterPartial?.amountPaid)).toBe(200);
+
+      const rest = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "record-payment",
+        requestId: randomUUID(),
+        invoiceId: school.invoiceId,
+        amount: "170.00",
+        method: "MOMO",
+        provider: "MTN MoMo",
+        providerReference: "MOMO-889911",
+      }));
+      expectStatus(rest, 200);
+
+      const settled = await inSchool(String(school.id), async (tx) => ({
+        invoice: await tx.studentInvoice.findUnique({ where: { id: String(school.invoiceId), schoolId: String(school.id) } }),
+        payments: await tx.feePayment.findMany({ where: { schoolId: String(school.id) }, orderBy: { createdAt: "asc" } }),
+      }));
+      school.paymentId = settled.payments[0]?.id;
+
+      expect(settled.invoice?.status).toBe("PAID");
+      expect(Number(settled.invoice?.amountPaid)).toBe(370);
+      expect(settled.payments).toHaveLength(2);
+      expect(settled.payments.every((payment) => payment.status === "RECORDED")).toBe(true);
+      expect(settled.payments.every((payment) => payment.receiptNumber.length > 0)).toBe(true);
+      expect(new Set(settled.payments.map((payment) => payment.receiptNumber)).size).toBe(2);
+    });
+
+    it("refuses a non-cash receipt without a transaction reference", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "record-payment",
+        requestId: randomUUID(),
+        invoiceId: school.secondInvoiceId,
+        amount: "10.00",
+        method: "MOMO",
+        providerReference: "",
+      }));
+
+      expectStatus(result, 400);
+      expect(result.body.error).toMatch(/reference/i);
+    });
+
+    it("refuses an overpayment", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "record-payment",
+        requestId: randomUUID(),
+        invoiceId: school.secondInvoiceId,
+        amount: "9999.00",
+        method: "CASH",
+      }));
+
+      expect(result.status, JSON.stringify(result.body)).toBeGreaterThanOrEqual(400);
+      const invoice = await inSchool(String(school.id), (tx) =>
+        tx.studentInvoice.findUnique({ where: { id: String(school.secondInvoiceId), schoolId: String(school.id) } }),
+      );
+      expect(invoice?.status).toBe("UNPAID");
+      expect(Number(invoice?.amountPaid)).toBe(0);
+    });
+
+    it("discounts an invoice and records the reason", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "apply-discount",
+        invoiceId: school.secondInvoiceId,
+        discountAmount: "70.00",
+        discountReason: "Sibling scholarship",
+      }));
+      expectStatus(result, 200);
+
+      const invoice = await inSchool(String(school.id), (tx) =>
+        tx.studentInvoice.findUnique({ where: { id: String(school.secondInvoiceId), schoolId: String(school.id) } }),
+      );
+      expect(Number(invoice?.discountAmount)).toBe(70);
+      expect(invoice?.discountReason).toBe("Sibling scholarship");
+      expect(invoice?.status).toBe("UNPAID");
+    });
+
+    it("refuses a discount with money attached but no reason", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "apply-discount",
+        invoiceId: school.secondInvoiceId,
+        discountAmount: "5.00",
+        discountReason: "",
+      }));
+      expectStatus(result, 400);
+    });
+
+    it("settles the discounted invoice for what is actually owed", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "record-payment",
+        requestId: randomUUID(),
+        invoiceId: school.secondInvoiceId,
+        amount: "300.00",
+        method: "BANK_TRANSFER",
+        provider: "GCB Bank",
+        providerReference: "GCB-55120",
+      }));
+      expectStatus(result, 200);
+
+      const invoice = await inSchool(String(school.id), (tx) =>
+        tx.studentInvoice.findUnique({ where: { id: String(school.secondInvoiceId), schoolId: String(school.id) } }),
+      );
+      expect(invoice?.status).toBe("PAID");
+      expect(Number(invoice?.amountPaid)).toBe(300);
+    });
+
+    it("reverses a receipt and restores the balance", async () => {
+      const result = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "reverse-payment",
+        paymentId: school.paymentId,
+        reason: "Recorded against the wrong invoice",
+      }));
+      expectStatus(result, 200);
+
+      const rows = await inSchool(String(school.id), async (tx) => ({
+        payment: await tx.feePayment.findUnique({ where: { id: String(school.paymentId), schoolId: String(school.id) } }),
+        invoice: await tx.studentInvoice.findUnique({ where: { id: String(school.invoiceId), schoolId: String(school.id) } }),
+      }));
+      expect(rows.payment?.status).toBe("REVERSED");
+      expect(rows.payment?.reversalReason).toBe("Recorded against the wrong invoice");
+      expect(rows.payment?.reversedAt).toBeInstanceOf(Date);
+      expect(Number(rows.invoice?.amountPaid)).toBe(170);
+      expect(rows.invoice?.status).toBe("PARTIAL");
+    });
+
+    it("refuses a teacher in the finance workspace", async () => {
+      signInAs(teacherContext());
+      const result = await call(feesRoute.POST, post("/api/school/fees", { action: "search-fees", query: "adm" }));
+      expectStatus(result, 403);
+    });
+  });
+
+  describe("assessment scores and grades", () => {
+    it("creates an assessment inside the active term", async () => {
+      const result = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "create-assessment",
+        classId: school.classId,
+        subjectId: school.subjectId,
+        title: "Class Test 1",
+        assessmentDate: dayKey(-5),
+        maxScore: "100.00",
+        weight: "1",
+      }));
+      expectStatus(result, 200);
+
+      const assessment = await inSchool(String(school.id), (tx) =>
+        tx.assessment.findFirst({ where: { schoolId: String(school.id) } }),
+      );
+      school.assessmentId = assessment?.id;
+      expect(assessment?.title).toBe("Class Test 1");
+      expect(Number(assessment?.maxScore)).toBe(100);
+      expect(assessment?.termId).toBe(school.termId);
+    });
+
+    it("refuses an assessment dated outside the active term", async () => {
+      const result = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "create-assessment",
+        classId: school.classId,
+        subjectId: school.subjectId,
+        title: "Out Of Term Test",
+        assessmentDate: dayKey(120),
+        maxScore: "100.00",
+      }));
+
+      expect(result.status, JSON.stringify(result.body)).toBeGreaterThanOrEqual(400);
+      const assessments = await inSchool(String(school.id), (tx) => tx.assessment.count({ where: { schoolId: String(school.id) } }));
+      expect(assessments).toBe(1);
+    });
+
+    it("records marks and refuses one above the maximum", async () => {
+      const saved = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "save-scores",
+        assessmentId: school.assessmentId,
+        scores: [
+          { studentId: school.studentId, score: "82.50" },
+          { studentId: school.secondStudentId, score: "64.00" },
+        ],
+      }));
+      expectStatus(saved, 200);
+
+      const scores = await inSchool(String(school.id), (tx) =>
+        tx.assessmentScore.findMany({ where: { schoolId: String(school.id), assessmentId: String(school.assessmentId) } }),
+      );
+      expect(scores).toHaveLength(2);
+      expect(scores.map((score) => Number(score.score)).sort((a, b) => a - b)).toEqual([64, 82.5]);
+
+      const tooHigh = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "save-scores",
+        assessmentId: school.assessmentId,
+        scores: [{ studentId: school.studentId, score: "140.00" }],
+      }));
+      expect(tooHigh.status, JSON.stringify(tooHigh.body)).toBeGreaterThanOrEqual(400);
+
+      const unchanged = await inSchool(String(school.id), (tx) =>
+        tx.assessmentScore.findFirst({
+          where: {
+            schoolId: String(school.id),
+            studentId: String(school.studentId),
+            assessmentId: String(school.assessmentId),
+          },
+        }),
+      );
+      expect(Number(unchanged?.score)).toBe(82.5);
+    });
+
+    it("refuses the same student twice in one score save", async () => {
+      const result = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "save-scores",
+        assessmentId: school.assessmentId,
+        scores: [
+          { studentId: school.studentId, score: "70.00" },
+          { studentId: school.studentId, score: "71.00" },
+        ],
+      }));
+
+      expectStatus(result, 400);
+      expect(result.body.error).toMatch(/only appear once/i);
+    });
+
+    it("configures a grade scale that must start at zero", async () => {
+      const withoutZero = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "save-grade-scale",
+        bands: [
+          { label: "A", minimumPercent: "80" },
+          { label: "B", minimumPercent: "50" },
+        ],
+      }));
+      expectStatus(withoutZero, 400);
+      expect(withoutZero.body.error).toMatch(/0%/);
+
+      const saved = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "save-grade-scale",
+        bands: [
+          { label: "A", minimumPercent: "80" },
+          { label: "B", minimumPercent: "65" },
+          { label: "C", minimumPercent: "50" },
+          { label: "D", minimumPercent: "0" },
+        ],
+      }));
+      expectStatus(saved, 200);
+
+      const bands = await inSchool(String(school.id), (tx) =>
+        tx.gradeBand.findMany({ where: { schoolId: String(school.id) } }),
+      );
+      expect(bands).toHaveLength(4);
+      expect(bands.map((band) => band.label).sort()).toEqual(["A", "B", "C", "D"]);
+    });
+
+    it("refuses a teacher saving a grade scale", async () => {
+      signInAs(teacherContext());
+      const result = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "save-grade-scale",
+        bands: [{ label: "Pass", minimumPercent: "0" }],
+      }));
+      expectStatus(result, 403);
+    });
+  });
+
+  describe("exports", () => {
+    it("downloads the attendance report for the class and term", async () => {
+      const response = await attendanceExportRoute.GET(
+        get(`/api/school/attendance/export?classId=${school.classId}&termId=${school.termId}`),
+      );
+      const csv = await response.text();
+      expect(response.status, `export answered ${response.status}: ${csv.slice(0, 300)}`).toBe(200);
+      expect(csv).toContain("ADM-2026-001");
+      expect(csv).toContain("ADM-2026-002");
+      expect(response.headers.get("cache-control")).toMatch(/no-store/);
+    });
+
+    it("refuses an export with no class chosen", async () => {
+      const response = await attendanceExportRoute.GET(get(`/api/school/attendance/export?termId=${school.termId}`));
+      expect(response.status).toBe(400);
+    });
+
+    it("downloads the invoice export", async () => {
+      const response = await feesExportRoute.GET(get(`/api/school/fees/export?type=invoices&termId=${school.termId}`));
+      const csv = await response.text();
+      expect(response.status, `export answered ${response.status}: ${csv.slice(0, 300)}`).toBe(200);
+      expect(csv).toContain(String(school.invoiceNumber));
+      expect(csv).toContain("370.00");
+    });
+
+    it("downloads the payment export, reversed receipts included", async () => {
+      const response = await feesExportRoute.GET(get("/api/school/fees/export?type=payments"));
+      const csv = await response.text();
+      expect(response.status, `export answered ${response.status}: ${csv.slice(0, 300)}`).toBe(200);
+      expect(csv).toContain("MOMO-889911");
+      expect(csv).toContain("GCB-55120");
+    });
+  });
+
+  describe("tenant scoping", () => {
+    it("gives a second school a workspace of its own", async () => {
+      const result = await call(registerRoute.POST, post("/api/schools/register", {
+        schoolName: "Second Demonstration School",
+        adminName: "Kwesi Appiah",
+        email: "kwesi.admin@example.com",
+        phone: "0244000888",
+        password: ADMIN_PASSWORD,
+        privacyAccepted: true,
+      }, { "x-forwarded-for": "203.0.113.21" }));
+      expectStatus(result, 201);
+
+      const created = await adminPrisma.school.findFirst({ where: { slug: String(result.body.schoolCode) } });
+      otherSchool.id = created?.id;
+      otherSchool.name = created?.name;
+      otherSchool.slug = created?.slug;
+
+      const rows = await inSchool(String(otherSchool.id), async (tx) => ({
+        user: await tx.user.findUnique({ where: { email: "kwesi.admin@example.com" } }),
+        membership: await tx.schoolMembership.findFirst({ where: { schoolId: String(otherSchool.id) } }),
+        students: await tx.student.count({ where: { schoolId: String(otherSchool.id) } }),
+      }));
+      otherSchool.userId = rows.user?.id;
+      otherSchool.membershipId = rows.membership?.id;
+
+      expect(otherSchool.id).toBeTruthy();
+      expect(otherSchool.id).not.toBe(school.id);
+      // A brand new tenant starts empty even though the database holds another school's work.
+      expect(rows.students).toBe(0);
+    });
+
+    it("shows the second school none of the first school's records", async () => {
+      signInAs(otherAdminContext());
+
+      const search = await call(studentsRoute.POST, post("/api/school/students", { action: "search-students", query: "akosua" }));
+      expectStatus(search, 200);
+      expect(JSON.stringify(search.body)).not.toContain("ADM-2026-001");
+
+      const fees = await call(feesRoute.POST, post("/api/school/fees", { action: "search-fees", query: "adm" }));
+      expectStatus(fees, 200);
+      expect(JSON.stringify(fees.body)).not.toContain(String(school.invoiceNumber));
+    });
+
+    it("refuses the second school's admin writing to the first school's class", async () => {
+      signInAs(otherAdminContext());
+
+      const attendance = await call(attendanceRoute.POST, post("/api/school/attendance", {
+        action: "save-attendance",
+        classId: school.classId,
+        attendanceDate: dayKey(0),
+        records: [{ studentId: school.studentId, status: "ABSENT", note: "" }],
+      }));
+      expect(attendance.status, JSON.stringify(attendance.body)).toBeGreaterThanOrEqual(400);
+
+      const payment = await call(feesRoute.POST, post("/api/school/fees", {
+        action: "record-payment",
+        requestId: randomUUID(),
+        invoiceId: school.invoiceId,
+        amount: "10.00",
+        method: "CASH",
+      }));
+      expect(payment.status, JSON.stringify(payment.body)).toBeGreaterThanOrEqual(400);
+
+      // The first school's register is exactly as it was left: PRESENT and LATE.
+      const marks = await inSchool(String(school.id), (tx) =>
+        tx.attendanceRecord.findMany({ where: { schoolId: String(school.id), classId: String(school.classId) } }),
+      );
+      expect(marks.map((mark) => mark.status).sort()).toEqual(["LATE", "PRESENT"]);
+
+      const invoice = await inSchool(String(school.id), (tx) =>
+        tx.studentInvoice.findUnique({ where: { id: String(school.invoiceId), schoolId: String(school.id) } }),
+      );
+      expect(Number(invoice?.amountPaid)).toBe(170);
+    });
+
+    it("refuses the second school's admin changing the first school's setup", async () => {
+      signInAs(otherAdminContext());
+      const result = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "save-absence-alerts",
+        absenceAlertsEnabled: false,
+        absenceAlertDays: 20,
+      }));
+
+      // The request is scoped to the caller's own school, so it succeeds there and
+      // leaves the first school's setting alone — which is the point.
+      expectStatus(result, 200);
+      const settings = await inSchool(String(school.id), (tx) =>
+        tx.schoolSettings.findUnique({ where: { schoolId: String(school.id) } }),
+      );
+      expect(settings?.absenceAlertsEnabled).toBe(true);
+      expect(settings?.absenceAlertDays).toBe(2);
+    });
+  });
+});

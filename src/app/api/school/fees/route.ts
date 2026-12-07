@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getAuthContext } from "@/lib/auth/context";
 import { isSameOriginRequest } from "@/lib/auth/origin";
+import { isUniqueConflict } from "@/lib/db/errors";
 import { accraDateKey } from "@/lib/format";
 import { GHS_AMOUNT_PATTERN, ghsCentsToDecimal, MAX_GHS_CENTS, parseGhsCents } from "@/lib/money";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
@@ -129,10 +130,6 @@ class FeeActionError extends Error {
 
 function dateAtUtcMidnight(value: string) {
   return new Date(`${value}T00:00:00.000Z`);
-}
-
-function isPrismaConflict(error: unknown) {
-  return Boolean(error && typeof error === "object" && "code" in error && error.code === "P2002");
 }
 
 async function writeAudit(
@@ -642,7 +639,7 @@ export async function POST(request: Request) {
     return NextResponse.json(result, { status: payload.action === "create-fee-structure" ? 201 : 200 });
   } catch (error) {
     if (error instanceof FeeActionError) return NextResponse.json({ error: error.message }, { status: error.status });
-    if (isPrismaConflict(error)) {
+    if (isUniqueConflict(error)) {
       if (payload.action === "record-payment") {
         try {
           const replay = await withTenantContext(context.schoolId, (tx) => resolvePaymentReplay(tx, context.schoolId, payload));

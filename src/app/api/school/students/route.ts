@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthContext } from "@/lib/auth/context";
 import { isSameOriginRequest } from "@/lib/auth/origin";
+import { isDatabaseError, isUniqueConflict } from "@/lib/db/errors";
 import { accraDateKey, dateOnlyUtc } from "@/lib/format";
 import { normalizeGhanaPhone } from "@/lib/phone";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
@@ -436,8 +437,14 @@ export async function POST(request: Request) {
     if (message === "GUARDIAN_LIMIT") return NextResponse.json({ error: "A student can have up to four guardian contacts. Remove one before adding another." }, { status: 409 });
     if (message === "GUARDIAN_SHARED_ACCOUNT") return NextResponse.json({ error: "This guardian account is shared with another school workspace, so the name or email cannot be changed here. Update the relationship or primary contact, or ask support." }, { status: 409 });
     if (message === "GUARDIAN_CONSENT_REFERENCE") return NextResponse.json({ error: "A consent reference needs at least 2 characters. Leave it blank if you have no form number." }, { status: 400 });
-    if (/choose an active class|enrollment date must fall/i.test(message)) return NextResponse.json({ error: message }, { status: 400 });
-    if (error && typeof error === "object" && "code" in error && error.code === "P2002") return NextResponse.json({ error: "A student, guardian, or admission number with those details already exists in this school." }, { status: 409 });
+    if (isUniqueConflict(error)) return NextResponse.json({ error: "A student, guardian, or admission number with those details already exists in this school." }, { status: 409 });
+    // Only this route's own validation messages may be repeated to the caller. A Prisma
+    // error quotes the source lines around the failing call, so it both leaks file paths
+    // and matches this pattern with the very text it quotes — which is why the conflict
+    // check above has to come first and why database errors are excluded here.
+    if (!isDatabaseError(error) && /choose an active class|enrollment date must fall/i.test(message)) {
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
     console.error("Student management mutation failed.", message);
     return NextResponse.json({ error: "Student record could not be saved. Try again or contact support." }, { status: 500 });
   }
