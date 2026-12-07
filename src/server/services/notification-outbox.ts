@@ -47,6 +47,8 @@ export const OUTBOX_STATUS_LABELS: Record<NotificationStatus, string> = {
 
 export const NOTIFICATION_KIND_LABELS: Record<string, string> = {
   PASSWORD_RESET: "Password reset link",
+  ANNOUNCEMENT: "Announcement",
+  ABSENCE_ALERT: "Absence alert",
 };
 
 /** Whether a recorded link can still be used, so nobody hands over a dead one. */

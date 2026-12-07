@@ -27,8 +27,15 @@ import { createHmac } from "node:crypto";
 
 export type NotificationChannel = "EMAIL" | "SMS" | "WHATSAPP";
 
-/** What the message is for. Stored on the row, so an outbox can be filtered. */
-export const NOTIFICATION_KINDS = ["PASSWORD_RESET"] as const;
+/**
+ * What the message is for. Stored on the row, so an outbox can be filtered.
+ *
+ * `PASSWORD_RESET` is account-level: it is written for a person by a caller who is
+ * not signed in and belongs to no workspace. `ANNOUNCEMENT` and `ABSENCE_ALERT`
+ * are a school's own messages about its own pupils and staff, and carry the
+ * `schoolId` that lets the school read them back and nobody else.
+ */
+export const NOTIFICATION_KINDS = ["PASSWORD_RESET", "ANNOUNCEMENT", "ABSENCE_ALERT"] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 
 export type NotificationStatus = "RECORDED" | "SENT" | "FAILED";
@@ -43,6 +50,15 @@ export interface NotificationMessage {
   /** Absolute or root-relative; providers that need an absolute URL must say so. */
   link?: string | null;
   userId?: string | null;
+  /** The workspace this message belongs to. Absent for account-level messages. */
+  schoolId?: string | null;
+  /**
+   * What the message is *about*, as a key the caller chooses: `absence:<pupil>:<day>`,
+   * `announcement:<id>:<person>`. A partial unique index on `(kind, reference)`
+   * makes a second attempt a conflict rather than a duplicate, so a button pressed
+   * twice messages nobody twice.
+   */
+  reference?: string | null;
 }
 
 export interface DeliveryOutcome {
@@ -98,6 +114,10 @@ export function webhookProvider(url: string, secret: string): NotificationProvid
         subject: message.subject ?? null,
         body: message.body,
         link: message.link ?? null,
+        // Passed on so a provider can dedupe on its side too. `schoolId` is not:
+        // a tenant id means nothing to a provider, and there is no reason to hand
+        // an internal identifier to a third party.
+        reference: message.reference ?? null,
         sentAt: new Date().toISOString(),
       });
       try {

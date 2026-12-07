@@ -114,6 +114,14 @@ enum AnnouncementStatus {
   ARCHIVED
 }
 
+/// Who an announcement is for. Guardians are reached on the phone number the
+/// office recorded (they have no email address and no sign-in yet); staff are
+/// reached on the address they sign in with.
+enum AnnouncementAudience {
+  GUARDIANS
+  STAFF
+}
+
 enum NotificationChannel {
   EMAIL
   SMS
@@ -143,6 +151,7 @@ model User {
   platformAuditEntries  PlatformAuditLog[]        @relation("PlatformAuditActor")
   passwordResetTokens   PasswordResetToken[]
   notifications         NotificationOutbox[]
+  publishedAnnouncements Announcement[] @relation("AnnouncementPublisher")
 
   @@index([status, createdAt])
 }
@@ -184,6 +193,7 @@ model School {
   announcements Announcement[]
   calendarEvents CalendarEvent[]
   auditEntries SchoolAuditLog[]
+  notifications NotificationOutbox[]
 
   @@index([status, createdAt])
 }
@@ -337,6 +347,7 @@ model SchoolClass {
   termResultFinalizations TermResultFinalization[]
   feeStructures FeeStructure[]
   invoices    StudentInvoice[]
+  announcements Announcement[]
 
   @@unique([schoolId, name, stream])
   @@unique([id, schoolId])
@@ -756,13 +767,23 @@ model Announcement {
   schoolId    String             @db.Uuid
   title       String
   body        String
+  audience    AnnouncementAudience @default(GUARDIANS)
+  /// Narrows a guardian announcement to one register. Never set for staff.
+  classId     String?            @db.Uuid
   status      AnnouncementStatus @default(DRAFT)
   publishedAt DateTime?
+  publishedByUserId String?      @db.Uuid
+  /// Messages recorded when this was published. Written in the same transaction as
+  /// those messages and never updated afterwards.
+  messageCount Int               @default(0)
   createdAt   DateTime           @default(now())
   updatedAt   DateTime           @updatedAt
   school      School             @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  schoolClass SchoolClass?       @relation(fields: [classId, schoolId], references: [id, schoolId], onDelete: Cascade)
+  publishedBy User?              @relation("AnnouncementPublisher", fields: [publishedByUserId], references: [id], onDelete: SetNull)
 
   @@index([schoolId, status, publishedAt])
+  @@index([schoolId, classId])
 }
 
 model CalendarEvent {
@@ -858,9 +879,17 @@ model PasswordResetToken {
 /// administrators, because a queued message can carry a recovery link.
 model NotificationOutbox {
   id                String              @id @default(uuid()) @db.Uuid
+  /// The workspace a message belongs to. NULL for account-level messages (password
+  /// recovery), which are written by a signed-out caller and belong to no school.
+  schoolId          String?             @db.Uuid
   userId            String?             @db.Uuid
   channel           NotificationChannel
   kind              String
+  /// What the message is about, as a key the caller supplies: `absence:<pupil>:<day>`,
+  /// `announcement:<id>:<contact>`. A partial unique index on `(kind, reference)`
+  /// makes "one message per reference" a database invariant, so a button pressed
+  /// twice records once. NULL where there is no natural key.
+  reference         String?
   recipient         String
   subject           String?
   body              String
@@ -872,9 +901,11 @@ model NotificationOutbox {
   sentAt            DateTime?
   createdAt         DateTime            @default(now())
   updatedAt         DateTime            @updatedAt
+  school            School?             @relation(fields: [schoolId], references: [id], onDelete: Cascade)
   user              User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([status, createdAt])
   @@index([kind, createdAt])
   @@index([userId, createdAt])
+  @@index([schoolId, createdAt])
 }

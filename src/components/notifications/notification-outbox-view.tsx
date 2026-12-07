@@ -122,8 +122,10 @@ export function NotificationOutboxView({ data, filterMessage, basePath, apiBaseP
           <p className="eyebrow">Platform operations</p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Recorded messages</h1>
           <p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">
-            Every message SchoolDesk wanted to send, and what became of it. With no delivery provider connected, a password
-            reset link waits here for you to hand over — the same way a teacher&apos;s initial password is handed over today.
+            Every message SchoolDesk wanted to send, and what became of it: what a school published to its guardians and
+            staff, the absence alerts it recorded, and the password reset links it issued. With no delivery provider
+            connected, each one waits here for you to hand over — the same way a teacher&apos;s initial password is handed
+            over today.
           </p>
         </div>
         <span className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600">
@@ -142,7 +144,10 @@ export function NotificationOutboxView({ data, filterMessage, basePath, apiBaseP
               deliver them automatically — see the README. Nothing is ever marked sent unless a provider said so.
             </>
           ) : (
-            <>Nothing is waiting to be handed over. Messages appear here as soon as somebody asks to recover a password.</>
+            <>
+              Nothing is waiting to be handed over. Messages appear here as soon as a school publishes an announcement,
+              records an absence alert, or somebody asks to recover a password.
+            </>
           )}
         </p>
       </div>
