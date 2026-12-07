@@ -91,7 +91,13 @@ export function censusSql(): string {
     WITH s AS (SELECT "id" FROM "School" WHERE "slug" = $1)
     SELECT
       (SELECT count(*)::text FROM "School" WHERE "id" IN (SELECT "id" FROM s)) AS "schools",
-      (SELECT count(*)::text FROM "User") AS "users",
+      -- Scoped to the reserved id block: the same scope the seed writes to, and the
+      -- same scope a replace deletes from. Counting the whole table instead would
+      -- measure the database rather than the demo workspace, and a preview anybody
+      -- has clicked through holds accounts the seed never made -- an invited
+      -- guardian created by linking a contact, say -- so a replace could then never
+      -- census clean, however correct the workspace it just rebuilt was.
+      (SELECT count(*)::text FROM "User" WHERE "id"::text LIKE '5eed%') AS "users",
       (SELECT count(*)::text FROM "SchoolMembership" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "memberships",
       (SELECT count(*)::text FROM "SchoolMembershipRole" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "membershipRoles",
       (SELECT count(*)::text FROM "ParentProfile" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "parentProfiles",
@@ -222,18 +228,19 @@ export function describeSsl(connectionString: string): string {
 
 /** Reads one staff digest of the workspace being replaced, so the shared demo
  *  password survives a reseed without ever being passed in from outside. */
-async function existingPasswordHash(client: SqlClient): Promise<string> {
-  const result = await client.query<{ hash: string | null }>(
-    `SELECT u."passwordHash" AS hash FROM "User" u
+async function existingPasswordHash(client: SqlClient): Promise<{ hash: string; email: string | null }> {
+  const result = await client.query<{ hash: string | null; email: string | null }>(
+    `SELECT u."passwordHash" AS hash, u."email" AS email FROM "User" u
      JOIN "SchoolMembership" m ON m."userId" = u."id"
      JOIN "School" sc ON sc."id" = m."schoolId"
      WHERE sc."slug" = $1 AND u."passwordHash" IS NOT NULL
      ORDER BY u."email" LIMIT 1`,
     [SCHOOL_SLUG],
   );
-  const hash = result.rows[0]?.hash ?? null;
+  const row = result.rows[0];
+  const hash = row?.hash ?? null;
   if (!hash) throw new Error(`--replace asked for the digest of ${SCHOOL_SLUG}, but no staff account with a password exists there`);
-  return hash;
+  return { hash, email: row?.email ?? null };
 }
 
 /** Refuses databases that hold a real school alongside (or instead of) the demo
@@ -294,7 +301,20 @@ export async function applyDemoSeed(options: ApplyOptions): Promise<SeedCensus> 
     let passwordHash = options.passwordHash ?? "";
     if (options.replace) {
       log(`replacing the ${SCHOOL_SLUG} workspace: ${String(demoSchools)} demo school(s), no other schools present`);
-      if (!passwordHash) passwordHash = await existingPasswordHash(client);
+      if (!passwordHash) {
+        // Keep the password the accounts already have, so replacing a demo nobody
+        // asked to re-key does not lock the operator out of their own preview.
+        const kept = await existingPasswordHash(client);
+        passwordHash = kept.hash;
+        // And say whose digest that is. One account's password becomes every demo
+        // account's password, and "the first by email" can change without anything
+        // in the command changing: `scripts/dev/smoke.mjs` rewrites the bursar's
+        // password, so a replace run straight after a smoke keeps that one. Read
+        // from the output, that is a diagnosis; read from the keyboard, a mystery.
+        log(
+          `reusing the password digest of ${kept.email ?? `the first ${SCHOOL_SLUG} staff account`} for every demo account; pass --hash to choose one`,
+        );
+      }
       // TRUNCATE rather than DELETE, because receipts and allocations carry
       // delete-blocking immutability triggers on purpose: they must stop the app,
       // not stop an operator rebuilding a demo. Cascade reaches every tenant

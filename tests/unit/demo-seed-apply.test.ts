@@ -65,6 +65,46 @@ describe("demo seed apply", () => {
     expect(() => seedTransactionBody("SELECT 1;")).toThrow(/BEGIN\/COMMIT pair/);
   });
 
+  it("clears every scratch table before creating it, so a second apply can run", () => {
+    // On PostgreSQL a temporary table dies with its session, so this is a no-op.
+    // A local `prisma dev` server is PGlite — one backend behind a socket — where
+    // a scratch table outlives the connection that created it, and re-seeding the
+    // same server then fails with "relation … already exists" before it has written
+    // anything. Checked for every temp table the generator emits, so a third one
+    // cannot reintroduce the failure.
+    const created = [...seed.sql.matchAll(/CREATE TEMP TABLE "([A-Za-z]+)"/g)].map((match) => match[1]);
+    expect(created.length).toBeGreaterThanOrEqual(2);
+    for (const name of created) {
+      const drop = seed.sql.indexOf(`DROP TABLE IF EXISTS "${name}";`);
+      const create = seed.sql.indexOf(`CREATE TEMP TABLE "${name}"`);
+      expect(drop, `${name} is never dropped`).toBeGreaterThan(-1);
+      expect(drop, `${name} must be dropped before it is created`).toBeLessThan(create);
+    }
+  });
+
+  it("measures the demo workspace, never the whole database", () => {
+    // Every census key has to be scoped — to the demo school, to the demo slug, or
+    // to the reserved id block — or it counts rows the seed never wrote. An
+    // unscoped key makes a replace impossible on a preview anybody has used:
+    // linking a guardian to a pupil creates an invited parent account, and the
+    // workspace can then never census clean again.
+    const scoped = [/FROM s\)/, /5eed%/, /"slug" = \$1/];
+    const sql = censusSql();
+    const keys = [...sql.matchAll(/AS "([A-Za-z]+)"/g)];
+    expect(keys.length).toBeGreaterThan(30);
+
+    let previous = 0;
+    for (const match of keys) {
+      const end = (match.index ?? 0) + match[0].length;
+      const statement = sql.slice(previous, end);
+      previous = end;
+      expect(
+        scoped.some((pattern) => pattern.test(statement)),
+        `${match[1]} is not scoped to the demo workspace: ${statement.trim().replace(/\s+/g, " ").slice(0, 140)}`,
+      ).toBe(true);
+    }
+  });
+
   it("measures exactly the keys the generator promises", () => {
     const measured = [...censusSql().matchAll(/AS "([a-zA-Z]+)"/g)].map((match) => match[1] ?? "");
     const promised = Object.keys(seed.expected);
@@ -110,7 +150,8 @@ describe("demo seed apply", () => {
         query: async (text: string): Promise<{ rows: any[] }> => {
           statements.push(text.trim().split("\n")[0]?.slice(0, 48) ?? "");
           if (text.includes('AS "students"')) return { rows: [rows] };
-          if (text.includes('"passwordHash" AS hash')) return { rows: [{ hash: DEMO_PASSWORD_HASH }] };
+          if (text.includes('"passwordHash" AS hash'))
+            return { rows: [{ hash: DEMO_PASSWORD_HASH, email: "bursar@akosua-demo.test" }] };
           if (text.includes("pg_has_role")) return { rows: [{ may: true }] };
           if (text.includes('count(*) FILTER (WHERE "slug"')) return { rows: [{ schools: "1", demo: "1" }] };
           return { rows: [] };
@@ -141,6 +182,13 @@ describe("demo seed apply", () => {
     expect(statements).toContain("COMMIT");
     expect(statements.some((line) => line.startsWith("log:demo:seed:apply -> db.example:5432: sslmode=unspecified")))
       .toBe(true);
+    // Replacing without --hash keeps a password that already exists, and says whose
+    // it is: one account's digest becomes every demo account's digest.
+    expect(
+      statements.some((line) =>
+        line.startsWith("log:reusing the password digest of bursar@akosua-demo.test for every demo account"),
+      ),
+    ).toBe(true);
     expect(census["students"]).toBe("24");
     expect(census["billed"]).toBe(seed.expected.billed);
   }, 30_000);
