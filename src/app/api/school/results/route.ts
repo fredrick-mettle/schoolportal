@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getAuthContext } from "@/lib/auth/context";
 import { isSameOriginRequest } from "@/lib/auth/origin";
+import { isUniqueConflict } from "@/lib/db/errors";
 import { assessmentMarkToDecimal, ASSESSMENT_MARK_PATTERN, parseAssessmentMark } from "@/lib/assessment-marks";
 import { ASSESSMENT_WEIGHT_PATTERN, calculateWeightedTermResult, formatAssessmentWeight, MINIMUM_GRADE_PERCENT_PATTERN, parseAssessmentWeight, parseMinimumGradePercent } from "@/lib/grading";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
@@ -152,12 +153,6 @@ type TermScoreRow = {
   weightBasisPoints: number;
   score: string | null;
 };
-
-function isUniqueConflict(error: unknown) {
-  if (!error || typeof error !== "object") return false;
-  const details = error as { code?: unknown; meta?: { code?: unknown } };
-  return details.code === "P2002" || details.code === "23505" || (details.code === "P2010" && details.meta?.code === "23505");
-}
 
 async function getActiveTerm(tx: TransactionClient, schoolId: string) {
   const rows = await tx.$queryRaw<ActiveTermRow[]>`

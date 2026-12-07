@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthContext } from "@/lib/auth/context";
 import { isSameOriginRequest } from "@/lib/auth/origin";
+import { isDatabaseError, isUniqueConflict } from "@/lib/db/errors";
 import { normalizeGhanaPhone } from "@/lib/phone";
 import { withTenantContext } from "@/lib/tenancy/context";
 
@@ -204,8 +205,12 @@ export async function POST(request: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : "School setup could not be saved.";
     if (message === "SCHOOL_ACCESS_PAUSED") return NextResponse.json({ error: "This school workspace is suspended." }, { status: 403 });
-    if (error && typeof error === "object" && "code" in error && error.code === "P2002") return NextResponse.json({ error: "A record with those details already exists in this school." }, { status: 409 });
-    if (/valid Ghana phone|belong to this school|does not belong|not found|Choose an active|account already uses|Term dates must/i.test(message)) return NextResponse.json({ error: message }, { status: 400 });
+    if (isUniqueConflict(error)) return NextResponse.json({ error: "A record with those details already exists in this school." }, { status: 409 });
+    // Never repeat a database error: Prisma quotes the source around the failure, which
+    // would leak file paths and would match this pattern with the text it quotes.
+    if (!isDatabaseError(error) && /valid Ghana phone|belong to this school|does not belong|not found|Choose an active|account already uses|Term dates must/i.test(message)) {
+      return NextResponse.json({ error: message }, { status: 400 });
+    }
     console.error("School setup mutation failed.", message);
     return NextResponse.json({ error: "School setup could not be saved. Try again or contact support." }, { status: 500 });
   }
