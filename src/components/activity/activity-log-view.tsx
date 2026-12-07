@@ -25,6 +25,7 @@ const GROUP_TONES: Record<string, string> = {
   fees: "bg-amber-50 text-amber-800",
   results: "bg-indigo-50 text-indigo-700",
   exports: "bg-rose-50 text-rose-700",
+  access: "bg-teal-50 text-teal-800",
   platform: "bg-navy-900/10 text-navy-900",
 };
 

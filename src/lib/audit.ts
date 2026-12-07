@@ -25,7 +25,7 @@ import { formatGhanaDate, formatGhs } from "@/lib/format";
  */
 
 /** Areas the log can be filtered by. Values are URL-safe; labels are not. */
-export const AUDIT_GROUPS = ["setup", "students", "attendance", "fees", "results", "exports", "platform"] as const;
+export const AUDIT_GROUPS = ["setup", "students", "attendance", "fees", "results", "exports", "access", "platform"] as const;
 export type AuditGroup = (typeof AUDIT_GROUPS)[number];
 
 export const AUDIT_GROUP_LABELS: Record<AuditGroup, string> = {
@@ -35,6 +35,7 @@ export const AUDIT_GROUP_LABELS: Record<AuditGroup, string> = {
   fees: "Fees & payments",
   results: "Assessments & results",
   exports: "Downloads & exports",
+  access: "Sign-in & passwords",
   platform: "Platform administration",
 };
 
@@ -108,6 +109,11 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   REPORT_CARD_EXPORTED: { label: "Report card downloaded", group: "exports" },
   ACTIVITY_LOG_EXPORTED: { label: "Activity log downloaded", group: "exports" },
 
+  // Sign-in and password recovery. Written for an account, into every workspace
+  // that person belongs to, so a headteacher can see a reset on a staff account.
+  PASSWORD_RESET_REQUESTED: { label: "Password reset requested", group: "access" },
+  PASSWORD_RESET_COMPLETED: { label: "Password reset completed", group: "access" },
+
   // Platform administration (written to `PlatformAuditLog`)
   SCHOOL_ACTIVATED: { label: "School access restored", group: "platform" },
   SCHOOL_SUSPENDED: { label: "School access paused", group: "platform" },
@@ -124,6 +130,7 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   TeacherProfile: "Teacher",
   ClassSubjectAssignment: "Teaching assignment",
   Student: "Pupil",
+  User: "Account",
   AttendanceSession: "Attendance register",
   FeeStructure: "Fee structure",
   StudentInvoice: "Invoice",

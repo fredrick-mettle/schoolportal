@@ -22,12 +22,19 @@
  *   --base URL        instance to check            SMOKE_BASE        (default http://127.0.0.1:3000)
  *   --password SECRET demo staff password          SMOKE_PASSWORD    (required unless --read-only)
  *   --slug CODE       demo school code             SMOKE_SCHOOL_SLUG (default akosua-demo)
+ *   --database-url URL connection string for the instance's database
+ *                    SMOKE_DATABASE_URL. Optional: with it, the recovery checks
+ *                    read the reset link back out of the notification outbox the
+ *                    way an operator would, and finish the round trip over HTTP —
+ *                    which changes that account's password, so it never runs
+ *                    under --read-only.
  *   --read-only       skip every write
  *   --skip-platform   skip the Super Admin checks
  *
  * Exits 1 if any check fails, 0 if every check passed or was skipped.
  */
 
+import { randomBytes } from "node:crypto";
 import process from "node:process";
 
 const args = process.argv.slice(2);
@@ -42,6 +49,7 @@ function hasFlag(name) {
 const BASE = (flag("base") || process.env.SMOKE_BASE || "http://127.0.0.1:3000").replace(/\/$/, "");
 const PASSWORD = flag("password") || process.env.SMOKE_PASSWORD || "";
 const SLUG = flag("slug") || process.env.SMOKE_SCHOOL_SLUG || "akosua-demo";
+const DATABASE_URL = flag("database-url") || process.env.SMOKE_DATABASE_URL || "";
 const READ_ONLY = hasFlag("read-only");
 const SKIP_PLATFORM = hasFlag("skip-platform");
 
@@ -49,6 +57,9 @@ const accounts = {
   head: flag("head-email") || process.env.SMOKE_HEAD_EMAIL || `head@${SLUG}.test`,
   teacher: flag("teacher-email") || process.env.SMOKE_TEACHER_EMAIL || `teacher@${SLUG}.test`,
   platform: flag("platform-email") || process.env.SMOKE_PLATFORM_EMAIL || `platform@${SLUG}.test`,
+  // Recovery is exercised on the bursar, so the accounts the other checks sign in
+  // with keep the password they were seeded with.
+  bursar: flag("bursar-email") || process.env.SMOKE_BURSAR_EMAIL || `bursar@${SLUG}.test`,
 };
 
 /** Ids from `scripts/demo/generate-seed.ts`, which are stable by construction. */
@@ -83,7 +94,7 @@ function jar() {
   };
 }
 
-async function signIn(email) {
+async function signIn(email, password = PASSWORD) {
   const cookies = jar();
   const csrfResponse = await fetch(`${BASE}/api/auth/csrf`);
   cookies.absorb(csrfResponse);
@@ -92,7 +103,7 @@ async function signIn(email) {
     method: "POST",
     redirect: "manual",
     headers: { "content-type": "application/x-www-form-urlencoded", cookie: cookies.header(), origin: BASE },
-    body: new URLSearchParams({ csrfToken, email, password: PASSWORD, schoolCode: SLUG, json: "true" }),
+    body: new URLSearchParams({ csrfToken, email, password, schoolCode: SLUG, json: "true" }),
   });
   cookies.absorb(response);
   const session = await (await fetch(`${BASE}/api/auth/session`, { headers: { cookie: cookies.header() } })).json();
@@ -261,6 +272,104 @@ async function main() {
         check("the platform log names the school, not just its id", /\(akosua-demo\)|\(demo\)/.test(platformCsv.text));
       }
     }
+  }
+
+  // ── Password recovery ──────────────────────────────────────────────────────
+  // A token nobody issued, used to prove the endpoints refuse what they should.
+  const foreignToken = randomBytes(32).toString("base64url");
+  const strongPassword = "A-Strong-Password-2026";
+
+  const loginScreen = await get(jar(), "/login");
+  check("the sign-in screen links to recovery", /href="\/reset-password"/.test(loginScreen.text));
+
+  const recoveryScreen = await get(jar(), "/reset-password");
+  check(
+    "the recovery screen renders for somebody signed out",
+    recoveryScreen.status === 200 && /Request a reset link/.test(recoveryScreen.text),
+    `status ${recoveryScreen.status}`,
+  );
+  check(
+    "the recovery screen does not promise an email this deployment cannot send",
+    !/check your inbox|we have emailed|sent you an email/i.test(recoveryScreen.text),
+  );
+
+  const foreignLink = await get(jar(), `/reset-password?token=${foreignToken}`);
+  check("a link nobody issued is explained rather than accepted", foreignLink.status === 200 && /not valid on this deployment/.test(foreignLink.text));
+
+  const unknownRequest = await send(jar(), "POST", "/api/auth/password-reset/request", { email: `nobody-${Date.now()}@${SLUG}.test` });
+  const knownRequest = await send(jar(), "POST", "/api/auth/password-reset/request", { email: accounts.bursar });
+  check("a reset request is accepted", knownRequest.status === 200, JSON.stringify(knownRequest.body).slice(0, 120));
+  check(
+    "the answer is the same whether or not the address exists",
+    knownRequest.status === unknownRequest.status && knownRequest.text === unknownRequest.text,
+    `${knownRequest.status} vs ${unknownRequest.status}`,
+  );
+  check("the answer carries no link", !/token=/.test(knownRequest.text));
+
+  const crossOrigin = await fetch(`${BASE}/api/auth/password-reset/request`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: "https://evil.example" },
+    body: JSON.stringify({ email: accounts.bursar }),
+  });
+  check("a cross-origin reset request is refused", crossOrigin.status === 403, `status ${crossOrigin.status}`);
+
+  const foreignConfirm = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: foreignToken, password: strongPassword });
+  check("a link nobody issued cannot set a password", foreignConfirm.status === 400 && /not valid/i.test(foreignConfirm.text), `status ${foreignConfirm.status}`);
+  const weakConfirm = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: foreignToken, password: "short" });
+  check("a weak password is refused with the policy quoted", weakConfirm.status === 400 && /at least 12 characters/.test(weakConfirm.text));
+
+  if (READ_ONLY) {
+    skip("completing a recovery from the outbox", "--read-only was passed");
+  } else if (!DATABASE_URL) {
+    skip("completing a recovery from the outbox", "pass --database-url to read the recorded link back and finish the round trip");
+  } else {
+    const { default: pg } = await import("pg");
+    const client = new pg.Client({ connectionString: DATABASE_URL });
+    await client.connect();
+    let recorded = null;
+    try {
+      const found = await client.query(
+        `SELECT link, status, provider, "sentAt" FROM "NotificationOutbox"
+         WHERE recipient = $1 AND kind = 'PASSWORD_RESET'
+         ORDER BY "createdAt" DESC LIMIT 1`,
+        [accounts.bursar],
+      );
+      recorded = found.rows[0] ?? null;
+    } finally {
+      await client.end();
+    }
+
+    check(
+      "the message was recorded for an operator rather than sent",
+      Boolean(recorded) && recorded.status === "RECORDED" && recorded.provider === "record-only" && recorded.sentAt === null,
+      JSON.stringify(recorded)?.slice(0, 140),
+    );
+    const issuedToken = recorded?.link ? new URL(recorded.link, BASE).searchParams.get("token") : null;
+    check("the recorded link holds a usable token", Boolean(issuedToken) && issuedToken !== foreignToken);
+
+    const resetScreen = await get(jar(), `/reset-password?token=${issuedToken}`);
+    check(
+      "the recorded link opens the new-password screen",
+      resetScreen.status === 200 && /Choose a new password/.test(resetScreen.text) && !/not valid on this deployment/.test(resetScreen.text),
+    );
+
+    const newPassword = `Recovered-${Date.now().toString(36)}-Gh`;
+    const confirmed = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: issuedToken, password: newPassword });
+    check(
+      "the recorded link sets a new password over HTTP",
+      confirmed.status === 200 && confirmed.body.redirectTo === "/login?password-updated=1",
+      JSON.stringify(confirmed.body).slice(0, 140),
+    );
+
+    const recovered = await signIn(accounts.bursar, newPassword);
+    check(
+      "the new password signs in",
+      recovered.status === 302 && Boolean(recovered.session.user?.id),
+      JSON.stringify(recovered.session.user ?? recovered.session).slice(0, 140),
+    );
+
+    const reused = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: issuedToken, password: `Other-${Date.now().toString(36)}-Gh` });
+    check("the link cannot be used a second time", reused.status === 400 && /not valid/i.test(reused.text), `status ${reused.status}`);
   }
 
   const failed = outcomes.filter((outcome) => outcome.state === "fail");

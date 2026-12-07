@@ -98,6 +98,9 @@ export function LoginForm({ initialSchoolCode = "", passwordUpdated = false }: {
               <button type="submit" disabled={busy} className={buttonClassName("primary", "w-full py-3 text-base")}>
                 {busy ? <LoaderCircle size={18} className="animate-spin" /> : <>Sign in <ArrowRight size={17} /></>}
               </button>
+              <div className="text-center text-xs">
+                <a href="/reset-password" className="font-semibold text-blue-700 hover:text-blue-800">Forgot your password?</a>
+              </div>
               <p className="text-center text-xs leading-5 text-slate-400">Sign-in attempts are rate-limited. Contact your school administrator if your account is locked.</p>
             </form>
 
