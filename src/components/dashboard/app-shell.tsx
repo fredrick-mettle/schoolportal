@@ -2,7 +2,7 @@
 
 import { signOut } from "next-auth/react";
 import { usePathname } from "next/navigation";
-import { Bell, BookOpenCheck, CalendarDays, ClipboardCheck, Home, LogOut, MessageCircleMore, ScrollText, Settings2, UsersRound, Wallet } from "lucide-react";
+import { Bell, BookOpenCheck, CalendarDays, ClipboardCheck, History, Home, LogOut, MessageCircleMore, ScrollText, Settings2, UsersRound, Wallet } from "lucide-react";
 import { Brand } from "@/components/brand";
 import { buttonClassName } from "@/components/ui/button";
 import type { SchoolRole } from "@/lib/roles";
@@ -15,6 +15,7 @@ const navigation = [
   { label: "Attendance", icon: ClipboardCheck, href: "/dashboard/attendance", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
   { label: "Results", icon: BookOpenCheck, href: "/dashboard/results", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
   { label: "Report cards", icon: ScrollText, href: "/dashboard/report-cards", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
+  { label: "Activity log", icon: History, href: "/dashboard/activity", ready: true, adminOnly: true },
   { label: "Staff & classes", icon: BookOpenCheck, href: "#staff", ready: false, adminOnly: false },
   { label: "Messages", icon: MessageCircleMore, href: "#messages", ready: false, adminOnly: false },
   { label: "Calendar", icon: CalendarDays, href: "#calendar", ready: false, adminOnly: false },
@@ -49,7 +50,7 @@ export function AppShell({
     if ("roles" in item && item.roles && !item.roles.some((role) => roles.includes(role))) return false;
     return true;
   });
-  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : "Overview";
+  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : pathname.startsWith("/dashboard/activity") ? "Activity log" : "Overview";
 
   return (
     <div className="min-h-screen bg-[#f5f7fb]">
