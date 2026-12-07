@@ -114,6 +114,18 @@ enum AnnouncementStatus {
   ARCHIVED
 }
 
+enum NotificationChannel {
+  EMAIL
+  SMS
+  WHATSAPP
+}
+
+enum NotificationStatus {
+  RECORDED
+  SENT
+  FAILED
+}
+
 model User {
   id                    String                   @id @default(uuid()) @db.Uuid
   fullName              String
@@ -129,6 +141,8 @@ model User {
   platformRoles         PlatformRoleAssignment[]
   schoolAuditEntries    SchoolAuditLog[]          @relation("SchoolAuditActor")
   platformAuditEntries  PlatformAuditLog[]        @relation("PlatformAuditActor")
+  passwordResetTokens   PasswordResetToken[]
+  notifications         NotificationOutbox[]
 
   @@index([status, createdAt])
 }
@@ -816,4 +830,51 @@ model OtpChallenge {
 
   @@index([phoneE164, createdAt])
   @@index([expiresAt, consumedAt])
+}
+
+/// One outstanding recovery token per person, single-use, stored only as a digest.
+/// Account-level: like `User` and `OtpChallenge` it is outside the tenant policies,
+/// because a recovery request arrives from somebody signed in to no workspace.
+model PasswordResetToken {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @db.Uuid
+  tokenHash      String    @unique
+  expiresAt      DateTime
+  consumedAt     DateTime?
+  revokedAt      DateTime?
+  /// SHA-256 of the address the request named, so repeat requests can be throttled
+  /// and counted without storing the address a second time.
+  requestKeyHash String?
+  createdAt      DateTime  @default(now())
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId], where: raw("\"consumedAt\" IS NULL AND \"revokedAt\" IS NULL"), map: "PasswordResetToken_one_outstanding_per_user")
+  @@index([userId, createdAt])
+  @@index([expiresAt, consumedAt])
+}
+
+/// What the application asked to be sent, and what happened to the request.
+/// Written by the delivery layer for every notification; read only by platform
+/// administrators, because a queued message can carry a recovery link.
+model NotificationOutbox {
+  id                String              @id @default(uuid()) @db.Uuid
+  userId            String?             @db.Uuid
+  channel           NotificationChannel
+  kind              String
+  recipient         String
+  subject           String?
+  body              String
+  link              String?
+  status            NotificationStatus  @default(RECORDED)
+  provider          String              @default("record-only")
+  providerReference String?
+  failureReason     String?
+  sentAt            DateTime?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  user              User?               @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([kind, createdAt])
+  @@index([userId, createdAt])
 }

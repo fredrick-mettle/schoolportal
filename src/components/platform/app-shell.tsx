@@ -2,7 +2,7 @@
 
 import { signOut } from "next-auth/react";
 import { usePathname } from "next/navigation";
-import { Activity, Building2, CreditCard, LayoutDashboard, LogOut, Settings2, ShieldCheck } from "lucide-react";
+import { Activity, Building2, CreditCard, LayoutDashboard, LogOut, MessagesSquare, Settings2, ShieldCheck } from "lucide-react";
 import { Brand } from "@/components/brand";
 import { buttonClassName } from "@/components/ui/button";
 
@@ -10,6 +10,7 @@ const links = [
   { href: "/platform", label: "Overview", icon: LayoutDashboard, ready: true },
   { href: "/platform/schools", label: "Schools", icon: Building2, ready: true },
   { href: "#subscriptions", label: "Subscriptions", icon: CreditCard, ready: false },
+  { href: "/platform/notifications", label: "Recorded messages", icon: MessagesSquare, ready: true },
   { href: "/platform/activity", label: "System activity", icon: Activity, ready: true },
   { href: "#settings", label: "Settings", icon: Settings2, ready: false },
 ];

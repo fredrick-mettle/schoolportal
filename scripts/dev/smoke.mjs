@@ -22,12 +22,19 @@
  *   --base URL        instance to check            SMOKE_BASE        (default http://127.0.0.1:3000)
  *   --password SECRET demo staff password          SMOKE_PASSWORD    (required unless --read-only)
  *   --slug CODE       demo school code             SMOKE_SCHOOL_SLUG (default akosua-demo)
+ *   --database-url URL connection string for the instance's database
+ *                    SMOKE_DATABASE_URL. Optional: with it, the recovery checks
+ *                    read the reset link back out of the notification outbox the
+ *                    way an operator would, and finish the round trip over HTTP —
+ *                    which changes that account's password, so it never runs
+ *                    under --read-only.
  *   --read-only       skip every write
  *   --skip-platform   skip the Super Admin checks
  *
  * Exits 1 if any check fails, 0 if every check passed or was skipped.
  */
 
+import { randomBytes } from "node:crypto";
 import process from "node:process";
 
 const args = process.argv.slice(2);
@@ -42,6 +49,7 @@ function hasFlag(name) {
 const BASE = (flag("base") || process.env.SMOKE_BASE || "http://127.0.0.1:3000").replace(/\/$/, "");
 const PASSWORD = flag("password") || process.env.SMOKE_PASSWORD || "";
 const SLUG = flag("slug") || process.env.SMOKE_SCHOOL_SLUG || "akosua-demo";
+const DATABASE_URL = flag("database-url") || process.env.SMOKE_DATABASE_URL || "";
 const READ_ONLY = hasFlag("read-only");
 const SKIP_PLATFORM = hasFlag("skip-platform");
 
@@ -49,6 +57,9 @@ const accounts = {
   head: flag("head-email") || process.env.SMOKE_HEAD_EMAIL || `head@${SLUG}.test`,
   teacher: flag("teacher-email") || process.env.SMOKE_TEACHER_EMAIL || `teacher@${SLUG}.test`,
   platform: flag("platform-email") || process.env.SMOKE_PLATFORM_EMAIL || `platform@${SLUG}.test`,
+  // Recovery is exercised on the bursar, so the accounts the other checks sign in
+  // with keep the password they were seeded with.
+  bursar: flag("bursar-email") || process.env.SMOKE_BURSAR_EMAIL || `bursar@${SLUG}.test`,
 };
 
 /** Ids from `scripts/demo/generate-seed.ts`, which are stable by construction. */
@@ -83,7 +94,7 @@ function jar() {
   };
 }
 
-async function signIn(email) {
+async function signIn(email, password = PASSWORD) {
   const cookies = jar();
   const csrfResponse = await fetch(`${BASE}/api/auth/csrf`);
   cookies.absorb(csrfResponse);
@@ -92,7 +103,7 @@ async function signIn(email) {
     method: "POST",
     redirect: "manual",
     headers: { "content-type": "application/x-www-form-urlencoded", cookie: cookies.header(), origin: BASE },
-    body: new URLSearchParams({ csrfToken, email, password: PASSWORD, schoolCode: SLUG, json: "true" }),
+    body: new URLSearchParams({ csrfToken, email, password, schoolCode: SLUG, json: "true" }),
   });
   cookies.absorb(response);
   const session = await (await fetch(`${BASE}/api/auth/session`, { headers: { cookie: cookies.header() } })).json();
@@ -261,6 +272,156 @@ async function main() {
         check("the platform log names the school, not just its id", /\(akosua-demo\)|\(demo\)/.test(platformCsv.text));
       }
     }
+  }
+
+  // ── Password recovery ──────────────────────────────────────────────────────
+  // A token nobody issued, used to prove the endpoints refuse what they should.
+  const foreignToken = randomBytes(32).toString("base64url");
+  const strongPassword = "A-Strong-Password-2026";
+
+  const loginScreen = await get(jar(), "/login");
+  check("the sign-in screen links to recovery", /href="\/reset-password"/.test(loginScreen.text));
+
+  const recoveryScreen = await get(jar(), "/reset-password");
+  check(
+    "the recovery screen renders for somebody signed out",
+    recoveryScreen.status === 200 && /Request a reset link/.test(recoveryScreen.text),
+    `status ${recoveryScreen.status}`,
+  );
+  check(
+    "the recovery screen does not promise an email this deployment cannot send",
+    !/check your inbox|we have emailed|sent you an email/i.test(recoveryScreen.text),
+  );
+
+  const foreignLink = await get(jar(), `/reset-password?token=${foreignToken}`);
+  check("a link nobody issued is explained rather than accepted", foreignLink.status === 200 && /not valid on this deployment/.test(foreignLink.text));
+
+  const unknownRequest = await send(jar(), "POST", "/api/auth/password-reset/request", { email: `nobody-${Date.now()}@${SLUG}.test` });
+  const knownRequest = await send(jar(), "POST", "/api/auth/password-reset/request", { email: accounts.bursar });
+  check("a reset request is accepted", knownRequest.status === 200, JSON.stringify(knownRequest.body).slice(0, 120));
+  check(
+    "the answer is the same whether or not the address exists",
+    knownRequest.status === unknownRequest.status && knownRequest.text === unknownRequest.text,
+    `${knownRequest.status} vs ${unknownRequest.status}`,
+  );
+  check("the answer carries no link", !/token=/.test(knownRequest.text));
+
+  const crossOrigin = await fetch(`${BASE}/api/auth/password-reset/request`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: "https://evil.example" },
+    body: JSON.stringify({ email: accounts.bursar }),
+  });
+  check("a cross-origin reset request is refused", crossOrigin.status === 403, `status ${crossOrigin.status}`);
+
+  const foreignConfirm = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: foreignToken, password: strongPassword });
+  check("a link nobody issued cannot set a password", foreignConfirm.status === 400 && /not valid/i.test(foreignConfirm.text), `status ${foreignConfirm.status}`);
+  const weakConfirm = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: foreignToken, password: "short" });
+  check("a weak password is refused with the policy quoted", weakConfirm.status === 400 && /at least 12 characters/.test(weakConfirm.text));
+
+  let handedOverToken = null;
+
+  // The operator's half of recovery: read the recorded link out of the console the
+  // way a person would, hand it over, and finish. No database access needed.
+  if (READ_ONLY) {
+    skip("handing a recorded link over from the operator console", "--read-only was passed");
+  } else {
+    const operator = await signIn(accounts.platform);
+    if (!operator.session.user?.isPlatformAdmin) {
+      skip("handing a recorded link over from the operator console", `${accounts.platform} is not a Super Admin on this instance`);
+    } else {
+      const platformHome = await get(operator.cookies, "/platform");
+      check("the platform sidebar links to the message console", /href="\/platform\/notifications"/.test(platformHome.text));
+
+      const console_ = await get(operator.cookies, "/platform/notifications");
+      check("the operator console renders", console_.status === 200 && /Recorded messages/.test(console_.text), `status ${console_.status}`);
+      check("the console says plainly that nothing was sent", /not sent/.test(console_.text) && /RECORDED|Recorded — not sent/.test(console_.text));
+      check("the console names who the message is for", console_.text.includes(accounts.bursar) && /Password reset link/.test(console_.text));
+      check("the console lists the message without its link in the page", !/token=/.test(console_.text));
+      check("the console says whether the link still works", /Still usable/.test(console_.text));
+
+      const recorded = console_.text.match(/data-notification-id="([0-9a-f-]{36})"/);
+      check("each recorded message can be opened for handover", Boolean(recorded), recorded?.[1] ?? "no row id rendered");
+
+      const revealResponse = await fetch(`${BASE}/api/platform/notifications/${recorded?.[1]}/link`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: operator.cookies.header(), origin: BASE },
+      });
+      const revealed = (await revealResponse.json().catch(() => ({})));
+      const handedOver = revealed.message?.link ? new URL(revealed.message.link, BASE).searchParams.get("token") : null;
+      handedOverToken = handedOver;
+      check("a Super Admin can reveal the link", revealResponse.status === 200 && Boolean(handedOver), `status ${revealResponse.status}`);
+      check("the reveal is not cached", /no-store/.test(revealResponse.headers.get("cache-control") ?? ""));
+      check(
+        "the revealed message carries what an operator would forward",
+        revealed.message?.subject === "Reset your SchoolDesk password" && /Choose a new one within 60 minutes/.test(revealed.message?.body ?? ""),
+        JSON.stringify(revealed.message?.subject ?? revealed),
+      );
+      check("the console explains that links are relative without a configured base", revealed.message?.absoluteLink === null || /^https?:\/\//.test(revealed.message?.absoluteLink ?? ""));
+
+      const refusedReveal = await fetch(`${BASE}/api/platform/notifications/${recorded?.[1]}/link`, {
+        method: "POST",
+        headers: { "content-type": "application/json", cookie: head.cookies.header(), origin: BASE },
+      });
+      check("a headteacher cannot reveal a link", refusedReveal.status === 403, `status ${refusedReveal.status}`);
+
+      const platformLog = await get(operator.cookies, "/api/platform/activity/export");
+      check("the reveal is recorded against the operator", /Recorded message revealed/.test(platformLog.text));
+      check("the platform log does not carry the link itself", !platformLog.text.includes(handedOver ?? "\u0000"));
+
+      const resetScreen = await get(jar(), `/reset-password?token=${handedOver}`);
+      check("the handed-over link opens the new-password screen", resetScreen.status === 200 && /Choose a new password/.test(resetScreen.text));
+
+      const newPassword = `Recovered-${Date.now().toString(36)}-Gh`;
+      const confirmed = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: handedOver, password: newPassword });
+      check(
+        "the handed-over link sets a new password over HTTP",
+        confirmed.status === 200 && confirmed.body.redirectTo === "/login?password-updated=1",
+        JSON.stringify(confirmed.body).slice(0, 140),
+      );
+
+      const recovered = await signIn(accounts.bursar, newPassword);
+      check(
+        "the new password signs in",
+        recovered.status === 302 && Boolean(recovered.session.user?.id),
+        JSON.stringify(recovered.session.user ?? recovered.session).slice(0, 140),
+      );
+
+      const reused = await send(jar(), "POST", "/api/auth/password-reset/confirm", { token: handedOver, password: `Other-${Date.now().toString(36)}-Gh` });
+      check("the link cannot be used a second time", reused.status === 400 && /not valid/i.test(reused.text), `status ${reused.status}`);
+
+      const afterConsole = await get(operator.cookies, "/platform/notifications");
+      check("the console then marks the link as used", /Already used or replaced/.test(afterConsole.text));
+    }
+  }
+
+  // Optional, and independent of the console: what the storage layer actually holds.
+  if (READ_ONLY) {
+    skip("reading the outbox row itself", "--read-only was passed");
+  } else if (!DATABASE_URL) {
+    skip("reading the outbox row itself", "pass --database-url to check the stored row as well as the screen");
+  } else {
+    const { default: pg } = await import("pg");
+    const client = new pg.Client({ connectionString: DATABASE_URL });
+    await client.connect();
+    let row = null;
+    try {
+      const found = await client.query(
+        `SELECT link, status, provider, "sentAt" FROM "NotificationOutbox"
+         WHERE recipient = $1 AND kind = 'PASSWORD_RESET'
+         ORDER BY "createdAt" DESC LIMIT 1`,
+        [accounts.bursar],
+      );
+      row = found.rows[0] ?? null;
+    } finally {
+      await client.end();
+    }
+
+    check(
+      "the message was recorded for an operator rather than sent",
+      Boolean(row) && row.status === "RECORDED" && row.provider === "record-only" && row.sentAt === null,
+      JSON.stringify(row)?.slice(0, 140),
+    );
+    check("the stored body holds the link the console handed over", Boolean(row?.link) && row.link.includes(handedOverToken ?? "\u0000"));
   }
 
   const failed = outcomes.filter((outcome) => outcome.state === "fail");

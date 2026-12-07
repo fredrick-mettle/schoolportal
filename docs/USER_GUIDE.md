@@ -1,4 +1,4 @@
-# SchoolDesk user guide — Phases 1–12
+# SchoolDesk user guide — Phases 1–13
 
 ## School administrator / headteacher
 
@@ -9,6 +9,16 @@
 3. SchoolDesk creates an active school workspace and displays its school code on the sign-in link.
 4. Sign in with the administrator email and password. Use the school code if requested.
 
+### Recover a password
+
+1. On the sign-in screen, choose **Forgot your password?** (or open `/reset-password`).
+2. Enter the email address the account uses and choose **Request a reset link**. SchoolDesk gives the same answer whether or not that address has an account, so nothing is revealed about who is on the system.
+3. Collect the link. **This deployment sends no email or SMS**: with no messaging provider connected, the link is written to the notification outbox as *recorded*, and a Super Admin hands it to you from **Platform → Recorded messages**. Once a provider is connected, the link arrives by email instead and this step disappears.
+4. Open the link within an hour and choose a new password of at least 12 characters. It cannot be the password the account already uses.
+5. Sign in with the new password. Opening the link does not sign anybody in, and the link works once: a new request cancels any previous one.
+
+If the link says it is not valid, has already been used, or has expired, ask for a new one. Recovery also clears a sign-in throttle that repeated wrong passwords had set, so an account locked out by guessing is usable again immediately. Every request and every completed reset is written to the activity log (and to the platform log for an account with no school).
+
 ### Set up the school workspace
 
 1. From **Overview**, choose **School setup**. Only a School Admin or Headteacher can open this page.
@@ -18,7 +28,7 @@
 5. In **Classes & subjects**, add each class (for example, KG 1, Primary 4, or JHS 2), optional stream/level, and subjects. Archive a class/subject instead of deleting it; historical records are retained.
 6. In **Teachers & assignments**, create a teacher account, then assign the teacher to an active class and subject for an academic year.
 
-Teacher accounts use an initial password set by the administrator. At first sign-in, the teacher must choose a new password before opening the school workspace; SchoolDesk then signs them out, and they sign in again with that new password. SchoolDesk does **not** email, SMS, or WhatsApp credentials. Share the initial password through a secure school-approved channel; it is not sent or shown by any provider. Password reset/recovery and provider-backed invitations are not implemented yet. SchoolDesk does not record a teacher's privacy-notice acknowledgment, so the school must provide its staff privacy notice and determine the appropriate lawful basis for entering staff details.
+Teacher accounts use an initial password set by the administrator. At first sign-in, the teacher must choose a new password before opening the school workspace; SchoolDesk then signs them out, and they sign in again with that new password. SchoolDesk does **not** email, SMS, or WhatsApp credentials. Share the initial password through a secure school-approved channel; it is not sent or shown by any provider. A teacher who later forgets that password recovers it themselves — see **Recover a password** above — but provider-backed invitations are not implemented, so the first password still travels by hand. SchoolDesk does not record a teacher's privacy-notice acknowledgment, so the school must provide its staff privacy notice and determine the appropriate lawful basis for entering staff details.
 
 All profile, calendar, class, subject, teacher, and assignment changes are validated on the server, scoped to the signed-in school, and written to the school audit log. Do not share a staff login between people.
 
@@ -118,6 +128,17 @@ The school overview shows live student, teacher, attendance, and fee totals alre
 1. Create the initial Super Admin through the documented controlled seed process or database bootstrap.
 2. Sign in with that account to open `/platform`.
 3. Open **Schools** to review workspace summaries and activate/suspend school access.
+4. Open **Recorded messages** to hand over anything SchoolDesk could not deliver.
+
+### Hand over a recorded message
+
+Because no delivery provider is connected, a password reset link is written to the outbox as *recorded* and waits for a person.
+
+1. Open **Recorded messages** (`/platform/notifications`). The list is newest first and can be filtered by status, kind, channel, or free text (recipient, person, subject, provider reference).
+2. Find the message and check its link state: **Still usable**, **Already used or replaced**, **Expired**, or **Cannot be checked**. Do not hand over a link that is not still usable — ask the person to request a new one instead, which cancels the old one.
+3. Choose **Hand over link**. The link and the full message text appear, with copy buttons. The list itself never shows them: a screen left open, a screenshot, or a browser cache should not be carrying live credentials.
+4. Send it through a channel the school trusts. Where the deployment has no `PASSWORD_RESET_BASE_URL` or `AUTH_URL`, the link is a path (`/reset-password?token=…`) and you must say which address it opens on.
+5. Every reveal is written to **System activity** against your account, so a handed-over link is always attributable to the person who handed it over.
 
 The current console does not bill schools or calculate platform revenue. It does not show individual student records.
 
