@@ -118,6 +118,9 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   SCHOOL_ACTIVATED: { label: "School access restored", group: "platform" },
   SCHOOL_SUSPENDED: { label: "School access paused", group: "platform" },
   PLATFORM_ACTIVITY_LOG_EXPORTED: { label: "System activity downloaded", group: "platform" },
+  // Handing a recorded message to a person is a privileged act: the link inside a
+  // password reset message is a credential, so every reveal is attributable.
+  PLATFORM_NOTIFICATION_LINK_REVEALED: { label: "Recorded message revealed", group: "platform" },
 };
 
 /** Model names as they appear in `entityType`, rendered for people. */
@@ -131,6 +134,7 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   ClassSubjectAssignment: "Teaching assignment",
   Student: "Pupil",
   User: "Account",
+  NotificationOutbox: "Recorded message",
   AttendanceSession: "Attendance register",
   FeeStructure: "Fee structure",
   StudentInvoice: "Invoice",

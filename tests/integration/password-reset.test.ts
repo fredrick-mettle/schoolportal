@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { compare, hash } from "bcryptjs";
 import type { PrismaClient } from "@prisma/client";
+import { MAX_SOURCE_ATTEMPTS } from "@/lib/auth/rate-limit";
 import { isPrismaClientGenerated, startAppDatabase, type AppDatabase } from "../helpers/app-database";
 
 /**
@@ -60,6 +62,13 @@ const OTHER_PASSWORD = "Another-Password-1";
 
 type Json = Record<string, unknown>;
 
+/** The reveal route authenticates through `auth()`, so the session is replaced here. */
+const identity = vi.hoisted(() => ({ session: null as unknown }));
+
+vi.mock("@/lib/auth", () => ({
+  auth: async (): Promise<{ user?: unknown } | null> => identity.session as { user?: unknown } | null,
+}));
+
 const runSuite = isPrismaClientGenerated();
 
 describe.skipIf(!runSuite)("password recovery, end to end", () => {
@@ -70,6 +79,8 @@ describe.skipIf(!runSuite)("password recovery, end to end", () => {
   let tokens: typeof import("@/lib/auth/reset-token");
   let requestRoute: typeof import("@/app/api/auth/password-reset/request/route");
   let confirmRoute: typeof import("@/app/api/auth/password-reset/confirm/route");
+  let outbox: typeof import("@/server/services/notification-outbox");
+  let revealRoute: typeof import("@/app/api/platform/notifications/[notificationId]/link/route");
 
   const schoolA: Json = {};
   const schoolB: Json = {};
@@ -160,6 +171,12 @@ describe.skipIf(!runSuite)("password recovery, end to end", () => {
     return { status: response.status, text: await response.text(), headers: response.headers };
   }
 
+  /** For the one route here that takes a path parameter, as Next.js passes it. */
+  async function callWith<C>(handler: (request: Request, context: C) => Promise<Response>, request: Request, context: C) {
+    const response = await handler(request, context);
+    return { status: response.status, text: await response.text(), headers: response.headers };
+  }
+
   beforeAll(async () => {
     captureLogs();
     database = await startAppDatabase();
@@ -177,6 +194,8 @@ describe.skipIf(!runSuite)("password recovery, end to end", () => {
     tokens = await import("@/lib/auth/reset-token");
     requestRoute = await import("@/app/api/auth/password-reset/request/route");
     confirmRoute = await import("@/app/api/auth/password-reset/confirm/route");
+    outbox = await import("@/server/services/notification-outbox");
+    revealRoute = await import("@/app/api/platform/notifications/[notificationId]/link/route");
 
     fixtureHash = await hash(FIXTURE_PASSWORD, 10);
 
@@ -533,7 +552,7 @@ describe.skipIf(!runSuite)("password recovery, end to end", () => {
       expect(huge.status, huge.text).toBe(413);
     });
 
-    it("throttles an address and a source that keep asking", async () => {
+    it("throttles one address that keeps asking", async () => {
       for (let index = 0; index < 8; index += 1) {
         const response = await call(requestRoute.POST, postRequest("/api/auth/password-reset/request", { email: "eleanor.head@akropong.test" }));
         expectStatus(response, 200);
@@ -541,14 +560,24 @@ describe.skipIf(!runSuite)("password recovery, end to end", () => {
       const blocked = await call(requestRoute.POST, postRequest("/api/auth/password-reset/request", { email: "eleanor.head@akropong.test" }));
       expectStatus(blocked, 429);
       expect(JSON.parse(blocked.text).error).toMatch(/Too many/);
+      // Another address from the same source is unaffected: the lock is per address.
+      expectStatus(await call(requestRoute.POST, postRequest("/api/auth/password-reset/request", { email: "akosua.teacher@akropong.test" })), 200);
+    });
 
-      // Eight requests for an address that does not exist also lock the source,
-      // so a guessed list of addresses costs the guesser.
+    it("throttles a source only after far more probes, because an office shares one address", async () => {
+      // Probing addresses that do not exist costs the source, but a school behind
+      // one NAT must not be locked out by eight typos.
       for (let index = 0; index < 8; index += 1) {
+        expectStatus(await call(requestRoute.POST, postRequest("/api/auth/password-reset/request", { email: `probe${index}@nowhere.test` })), 200);
+      }
+      for (let index = 8; index < MAX_SOURCE_ATTEMPTS; index += 1) {
         await call(requestRoute.POST, postRequest("/api/auth/password-reset/request", { email: `probe${index}@nowhere.test` }));
       }
-      const probeBlocked = await call(requestRoute.POST, postRequest("/api/auth/password-reset/request", { email: "probe9@nowhere.test" }));
-      expectStatus(probeBlocked, 429);
+      const blocked = await call(
+        requestRoute.POST,
+        postRequest("/api/auth/password-reset/request", { email: `probe${MAX_SOURCE_ATTEMPTS}@nowhere.test` }),
+      );
+      expectStatus(blocked, 429);
     });
 
     it("confirms a good password and redirects to sign-in", async () => {
@@ -625,6 +654,242 @@ describe.skipIf(!runSuite)("password recovery, end to end", () => {
         }),
       );
       expect(huge.status, huge.text).toBe(413);
+    });
+  });
+
+  describe("the operator console", () => {
+    const emptyFilters = { query: "", status: "", kind: "", channel: "", page: 1 };
+    const operatorSession = () => ({ user: { id: String(people.operator.id), isPlatformAdmin: true, mustChangePassword: false } });
+
+    /**
+     * Extra rows, so paging and the counts have something to count. They belong to
+     * a *different* person from the recovery message: free text also searches the
+     * account a message is for, and rows sharing that account would all match.
+     */
+    async function padOutbox(count: number) {
+      for (let index = 0; index < count; index += 1) {
+        await adminPrisma.notificationOutbox.create({
+          data: {
+            userId: String(people.head.id),
+            channel: index % 3 === 0 ? "SMS" : "EMAIL",
+            kind: "PASSWORD_RESET",
+            recipient: `padded${index}@akropong.test`,
+            subject: `Reset your SchoolDesk password (${index})`,
+            body: `Placeholder ${index}`,
+            link: `/reset-password?token=${"p".repeat(40)}${index}`,
+            status: index % 5 === 0 ? "FAILED" : "RECORDED",
+            provider: "record-only",
+            failureReason: index % 5 === 0 ? "webhook could not be reached" : null,
+          },
+        });
+      }
+    }
+
+    it("lists a recorded message without the link or the body in it", async () => {
+      await service.requestPasswordReset("akosua.teacher@akropong.test");
+      const { token } = await issuedTokenFor("akosua.teacher@akropong.test");
+
+      const data = await outbox.getOutboxWorkspace({ userId: String(people.operator.id), filters: emptyFilters });
+
+      expect(data.title).toBe("Recorded messages");
+      expect(data.total).toBe(1);
+      expect(data.entries).toHaveLength(1);
+      const entry = data.entries[0];
+      expect(entry).toMatchObject({
+        kind: "PASSWORD_RESET",
+        kindLabel: "Password reset link",
+        channel: "EMAIL",
+        recipient: "akosua.teacher@akropong.test",
+        personName: "Akosua Mensah",
+        status: "RECORDED",
+        statusLabel: "Recorded — not sent",
+        provider: "record-only",
+        hasLink: true,
+        linkState: "live",
+      });
+      expect(entry.linkExpiresAt).toBeTruthy();
+      // The credential itself is not in the payload a screen renders by default.
+      expect(Object.keys(entry as object)).not.toContain("link");
+      expect(Object.keys(entry as object)).not.toContain("body");
+      expect(JSON.stringify(data)).not.toContain(token);
+      expect(data.baseUrl).toBeNull();
+    });
+
+    it("reports a link that has been used, so nobody hands over a dead one", async () => {
+      await service.requestPasswordReset("akosua.teacher@akropong.test");
+      const { token } = await issuedTokenFor("akosua.teacher@akropong.test");
+      await service.confirmPasswordReset({ token, password: NEW_PASSWORD });
+
+      const data = await outbox.getOutboxWorkspace({ userId: String(people.operator.id), filters: emptyFilters });
+      expect(data.entries[0]?.linkState).toBe("used");
+      expect(data.entries[0]?.hasLink).toBe(true);
+    });
+
+    it("refuses anybody who is not a Super Admin", async () => {
+      await service.requestPasswordReset("akosua.teacher@akropong.test");
+
+      await expect(outbox.getOutboxWorkspace({ userId: String(people.head.id), filters: emptyFilters })).rejects.toThrow(
+        /Platform administrator access is required/,
+      );
+      await expect(outbox.getRecordedMessage({ userId: String(people.head.id), notificationId: randomUUID() })).rejects.toThrow(
+        /Platform administrator access is required/,
+      );
+    });
+
+    it("filters by status, kind, channel, and free text", async () => {
+      await service.requestPasswordReset("akosua.teacher@akropong.test");
+      await padOutbox(6);
+
+      const read = (filters: Partial<typeof emptyFilters>) =>
+        outbox.getOutboxWorkspace({ userId: String(people.operator.id), filters: { ...emptyFilters, ...filters } });
+
+      expect((await read({})).total).toBe(7);
+      expect((await read({ status: "FAILED" })).total).toBe(2);
+      expect((await read({ status: "SENT" })).total).toBe(0);
+      expect((await read({ channel: "SMS" })).total).toBe(2);
+      expect((await read({ kind: "PASSWORD_RESET" })).total).toBe(7);
+      expect((await read({ query: "akosua.teacher" })).total).toBe(1);
+      expect((await read({ query: "Akosua Mensah" })).total).toBe(1);
+      expect((await read({ query: "padded3" })).total).toBe(1);
+      expect((await read({ query: "nobody-at-all" })).total).toBe(0);
+
+      const counts = await read({});
+      expect(counts.unfilteredTotal).toBe(7);
+      expect(counts.statuses.find((status) => status.value === "RECORDED")?.count).toBe(5);
+      expect(counts.statuses.find((status) => status.value === "FAILED")?.count).toBe(2);
+      expect(counts.channels.map((channel) => channel.value).sort()).toEqual(["EMAIL", "SMS"]);
+    });
+
+    it("pages the outbox and says when a filter was ignored", async () => {
+      await padOutbox(30);
+
+      const first = await outbox.getOutboxWorkspace({ userId: String(people.operator.id), filters: emptyFilters });
+      expect(first.pageSize).toBe(25);
+      expect(first.totalPages).toBe(2);
+      expect(first.entries).toHaveLength(25);
+
+      const second = await outbox.getOutboxWorkspace({
+        userId: String(people.operator.id),
+        filters: { ...emptyFilters, page: 2 },
+      });
+      expect(second.entries).toHaveLength(5);
+      expect(second.entries.map((entry) => entry.id)).not.toContain(first.entries[0]?.id);
+
+      const corrected = outbox.normalizeOutboxFilters({ status: "DELIVERED", page: "0", query: "x".repeat(400) });
+      expect(corrected.filters.status).toBe("");
+      expect(corrected.filters.page).toBe(1);
+      expect(corrected.filters.query).toHaveLength(120);
+      expect(corrected.message).toMatch(/not a recognised status/);
+      expect(corrected.message).toMatch(/Page numbers start at 1/);
+
+      // Case does not matter, and a good choice is kept as written.
+      expect(outbox.normalizeOutboxFilters({ status: "recorded" }).filters.status).toBe("RECORDED");
+      expect(outbox.normalizeOutboxFilters({ channel: "sms" }).filters.channel).toBe("SMS");
+      expect(outbox.normalizeOutboxFilters({ kind: "PASSWORD_RESET" }).filters.kind).toBe("PASSWORD_RESET");
+      expect(outbox.normalizeOutboxFilters({ kind: "ABSENCE_ALERT" }).message).toMatch(/not a recognised kind of message/);
+      expect(outbox.normalizeOutboxFilters({}).message).toBeNull();
+    });
+
+    it("hands over the link and the message, and records that it did", async () => {
+      await service.requestPasswordReset("akosua.teacher@akropong.test");
+      const { token, row } = await issuedTokenFor("akosua.teacher@akropong.test");
+
+      const found = await outbox.getRecordedMessage({ userId: String(people.operator.id), notificationId: row.id });
+      expect(found.exists).toBe(true);
+      if (!found.exists || !found.hasLink) throw new Error("expected a message with a link");
+
+      expect(found.message.link).toBe(row.link);
+      expect(found.message.link?.endsWith(token)).toBe(true);
+      expect(found.message.body).toContain("Akosua Mensah");
+      expect(found.message.absoluteLink).toBeNull();
+      expect(found.message.linkState).toBe("live");
+      expect(found.message.recipient).toBe("akosua.teacher@akropong.test");
+
+      const reveals = await adminPrisma.platformAuditLog.findMany({ where: { action: "PLATFORM_NOTIFICATION_LINK_REVEALED" } });
+      expect(reveals).toHaveLength(1);
+      expect(reveals[0]?.actorUserId).toBe(String(people.operator.id));
+      expect(reveals[0]?.entityType).toBe("NotificationOutbox");
+      expect(reveals[0]?.entityId).toBe(row.id);
+      expect(reveals[0]?.details).toMatchObject({
+        kind: "PASSWORD_RESET",
+        channel: "EMAIL",
+        status: "RECORDED",
+        provider: "record-only",
+        recipientMasked: "ak••••••@akropong.test",
+        linkAbsolute: false,
+        linkState: "live",
+      });
+      // The platform log is rendered on screen and downloaded as CSV: no link in it.
+      expect(JSON.stringify(reveals[0]?.details)).not.toContain(token);
+
+      // Reading it twice is two records, because two handovers may have happened.
+      await outbox.getRecordedMessage({ userId: String(people.operator.id), notificationId: row.id });
+      expect(await adminPrisma.platformAuditLog.count({ where: { action: "PLATFORM_NOTIFICATION_LINK_REVEALED" } })).toBe(2);
+    });
+
+    it("says when there is nothing to hand over", async () => {
+      await adminPrisma.notificationOutbox.create({
+        data: { channel: "SMS", kind: "ABSENCE_ALERT", recipient: "+233244123987", body: "Your ward was absent today.", status: "RECORDED" },
+      });
+      const noLink = await adminPrisma.notificationOutbox.findFirstOrThrow({ where: { kind: "ABSENCE_ALERT" } });
+
+      expect(await outbox.getRecordedMessage({ userId: String(people.operator.id), notificationId: noLink.id })).toEqual({
+        exists: true,
+        hasLink: false,
+      });
+      expect(await outbox.getRecordedMessage({ userId: String(people.operator.id), notificationId: randomUUID() })).toEqual({ exists: false });
+      // Neither refusal is a reveal, so neither is audited.
+      expect(await adminPrisma.platformAuditLog.count({ where: { action: "PLATFORM_NOTIFICATION_LINK_REVEALED" } })).toBe(0);
+    });
+
+    it("builds an absolute link only from configuration, never from the request", async () => {
+      await service.requestPasswordReset("akosua.teacher@akropong.test");
+      const { row } = await issuedTokenFor("akosua.teacher@akropong.test");
+
+      process.env.PASSWORD_RESET_BASE_URL = "https://portal.akropong.test";
+      try {
+        const data = await outbox.getOutboxWorkspace({ userId: String(people.operator.id), filters: emptyFilters });
+        expect(data.baseUrl).toBe("https://portal.akropong.test");
+
+        const found = await outbox.getRecordedMessage({ userId: String(people.operator.id), notificationId: row.id });
+        if (!found.exists || !found.hasLink) throw new Error("expected a message with a link");
+        expect(found.message.absoluteLink).toBe(`https://portal.akropong.test${row.link}`);
+      } finally {
+        delete process.env.PASSWORD_RESET_BASE_URL;
+      }
+    });
+
+    it("answers the reveal route only for a Super Admin, same-origin, real id", async () => {
+      await service.requestPasswordReset("akosua.teacher@akropong.test");
+      const { row } = await issuedTokenFor("akosua.teacher@akropong.test");
+      const revealPath = `/api/platform/notifications/${row.id}/link`;
+      const reveal = (headers: Record<string, string> = {}) =>
+        new Request(`${ORIGIN}${revealPath}`, { method: "POST", headers: { origin: ORIGIN, ...headers } });
+      const params = { params: Promise.resolve({ notificationId: row.id }) };
+
+      identity.session = operatorSession();
+      const allowed = await callWith(revealRoute.POST, reveal(), params);
+      expectStatus(allowed, 200);
+      expect(allowed.headers.get("cache-control")).toBe("private, no-store, max-age=0");
+      expect(allowed.headers.get("x-content-type-options")).toBe("nosniff");
+      const payload = JSON.parse(allowed.text) as { message: { link: string; body: string; recipient: string } };
+      expect(payload.message.link).toBe(row.link);
+      expect(payload.message.recipient).toBe("akosua.teacher@akropong.test");
+      expect(logs.join("\n")).not.toContain(row.link?.split("token=")[1] ?? "");
+
+      identity.session = { user: { id: String(people.head.id), isPlatformAdmin: false, mustChangePassword: false } };
+      expectStatus(await callWith(revealRoute.POST, reveal(), params), 403);
+
+      identity.session = null;
+      expectStatus(await callWith(revealRoute.POST, reveal(), params), 403);
+
+      identity.session = operatorSession();
+      expectStatus(await callWith(revealRoute.POST, reveal({ origin: "https://evil.example" }), params), 403);
+      expectStatus(await callWith(revealRoute.POST, reveal(), { params: Promise.resolve({ notificationId: "not-a-uuid" }) }), 404);
+      expectStatus(await callWith(revealRoute.POST, reveal(), { params: Promise.resolve({ notificationId: randomUUID() }) }), 404);
+
+      // Only the successful reveals were recorded.
+      expect(await adminPrisma.platformAuditLog.count({ where: { action: "PLATFORM_NOTIFICATION_LINK_REVEALED" } })).toBe(1);
     });
   });
 

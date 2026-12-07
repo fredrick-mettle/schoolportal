@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { isSameOriginRequest } from "@/lib/auth/origin";
-import { isRateLimited, recordFailedAttempt } from "@/lib/auth/rate-limit";
+import { MAX_SOURCE_ATTEMPTS, isRateLimited, recordFailedAttempt } from "@/lib/auth/rate-limit";
 import { requestPasswordReset } from "@/server/services/password-reset";
 
 export const runtime = "nodejs";
@@ -63,7 +63,7 @@ export async function POST(request: Request) {
   const sourceKey = `password-reset-source:${source}`;
 
   try {
-    if ((await isRateLimited(emailKey)) || (await isRateLimited(sourceKey))) {
+    if ((await isRateLimited(emailKey)) || (await isRateLimited(sourceKey, MAX_SOURCE_ATTEMPTS))) {
       return NextResponse.json({ error: "Too many password reset requests. Try again in a little while." }, { status: 429 });
     }
 
@@ -74,8 +74,9 @@ export async function POST(request: Request) {
     await recordFailedAttempt(emailKey);
     if (!result.issued) {
       // Probing an address that has no account also costs the source, so a list
-      // of guessed addresses is throttled by IP as well as by address.
-      await recordFailedAttempt(sourceKey);
+      // of guessed addresses is throttled by IP as well as by address — with a
+      // wider ceiling, because a school office shares one address.
+      await recordFailedAttempt(sourceKey, MAX_SOURCE_ATTEMPTS);
       return NextResponse.json(GENERIC_RESPONSE);
     }
 
