@@ -58,7 +58,7 @@ For Vercel and managed PostgreSQL setup, see [docs/DEPLOYMENT.md](docs/DEPLOYMEN
 
 Two things that suite does not prove, both deliberate and both stated in the file: the session is faked (`getAuthContext` is replaced, since a real one needs a cookie jar and a NextAuth request context), and row-level security is inert because PGlite authenticates every connection as its own superuser, which PostgreSQL exempts from RLS. The policies are covered by `tests/integration/rls.test.ts` — which runs inside PGlite, where a superuser can `SET ROLE schooldesk_runtime` — and by the hosted preview database, where the application connects as an unprivileged role.
 
-No PostgreSQL of your own? `npx prisma dev` starts the same throwaway server for `npm run dev` and prints a `DATABASE_URL` for it. Where `binaries.prisma.sh` is unreachable, `npm run db:generate` still works with `PRISMA_SCHEMA_ENGINE_BINARY` pointed at any existing file: Prisma 7 ships the WASM query compiler inside the npm package, and only the CLI's eager fetch of the native schema engine — which `generate` does not use — needs bypassing.
+No PostgreSQL of your own? `npx prisma dev` starts the same throwaway server for `npm run dev` and prints a `DATABASE_URL` for it. Where `binaries.prisma.sh` is unreachable, `npm run db:generate` still works with `PRISMA_SCHEMA_ENGINE_BINARY` pointed at any existing file: Prisma 7 ships the WASM query compiler inside the npm package, and only the CLI's eager fetch of the native schema engine — which `generate` does not use — needs bypassing. **That bypass covers `generate` and `build` only.** `prisma migrate deploy` really does shell out to the schema engine, so with the variable pointed at a stub it reports success and applies nothing. Apply migrations to a local `prisma dev` server through `applyMigrations()` in `tests/helpers/app-database.ts`, or leave the variable unset where the engine host is reachable.
 
 ## Continuous integration
 
@@ -73,3 +73,12 @@ mkdir -p .github/workflows && cp scripts/ci/ci.yml .github/workflows/ci.yml
 and commit the copy — or grant that permission and the move can be made for you. The file's own header repeats this.
 
 One guard in it is worth knowing about: after the tests run, `scripts/ci/check-test-results.mjs` reads Vitest's JSON report and **fails the build if any test was skipped**. The database suites skip themselves rather than fail when no Prisma client exists, which is right for a fresh clone and wrong for CI — a green run that silently exercised nothing would be worse than a red one. If that step ever fails, fix the missing prerequisite; do not silence the check.
+
+## Smoke-testing a running instance
+
+```bash
+npm run dev                                        # or any deployed URL
+node scripts/dev/smoke.mjs --password "$DEMO_PASSWORD"
+```
+
+`scripts/dev/smoke.mjs` signs in over HTTP with the demo accounts and checks what a browser would actually receive: every dashboard screen renders, the sidebar links resolve, a pupil and a register created through the API both land in the activity log, a teacher is turned away from leadership-only screens but still reaches attendance, and a Super Admin can pause a school — which locks its staff out — and restore it. It exits non-zero on any failed check and tolerates a log that already has entries, so it can be run repeatedly, against a local `prisma dev` database or against a deployment (`--base https://…`, `--read-only` to leave an instance unwritten). It is deliberately not part of CI, which has no server to point at; it is the check to run before showing the app to anyone.
