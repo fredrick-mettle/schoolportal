@@ -75,6 +75,14 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   TEACHER_ASSIGNMENT_REMOVED: { label: "Teacher assignment removed", group: "setup" },
   TEACHER_ASSIGNMENT_REASSIGNED: { label: "Course reassigned to another teacher", group: "setup" },
   STAFF_PASSWORD_RESET: { label: "Staff password reset by leadership", group: "setup" },
+  // The school calendar. In the setup group with the academic years and terms, because
+  // that is the group a headteacher reads when asking what the school's year looks like:
+  // a term is the shape of the year and a holiday is a hole in it. Removing an event is
+  // recorded with everything it said, so a date that disappears from the calendar still
+  // has a trace of having been there and of who took it away.
+  CALENDAR_EVENT_CREATED: { label: "Calendar event added", group: "setup" },
+  CALENDAR_EVENT_UPDATED: { label: "Calendar event changed", group: "setup" },
+  CALENDAR_EVENT_DELETED: { label: "Calendar event removed", group: "setup" },
 
   // Pupils, guardians and consent
   STUDENT_CREATED: { label: "Pupil record created", group: "students" },
@@ -126,6 +134,7 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   ASSESSMENT_MARKS_EXPORTED: { label: "Assessment marks downloaded", group: "exports" },
   REPORT_CARD_EXPORTED: { label: "Report card downloaded", group: "exports" },
   ACTIVITY_LOG_EXPORTED: { label: "Activity log downloaded", group: "exports" },
+  CALENDAR_EXPORTED: { label: "School calendar downloaded", group: "exports" },
 
   // Sign-in and password recovery. Written for an account, into every workspace
   // that person belongs to, so a headteacher can see a reset on a staff account.
@@ -203,6 +212,11 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   previousTeacher: "Previously taught by",
   courseCount: "Courses taught",
   remainingLeaders: "Leadership accounts still active",
+  eventTitle: "Event",
+  eventDates: "Dates",
+  previousDates: "Previous dates",
+  eventCategory: "Kind of day",
+  classLabel: "Class",
 };
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);
