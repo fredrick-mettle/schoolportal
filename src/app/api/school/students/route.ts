@@ -6,6 +6,7 @@ import { isDatabaseError, isUniqueConflict } from "@/lib/db/errors";
 import { accraDateKey, dateOnlyUtc } from "@/lib/format";
 import { normalizeGhanaPhone } from "@/lib/phone";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
+import { ensureParentProfile } from "@/server/services/guardian-profiles";
 import { studentDirectoryInclude } from "@/server/services/students";
 
 export const runtime = "nodejs";
@@ -87,8 +88,6 @@ const saveConsentSchema = z.object({
   if (!payload.consentCollectedAt) issues.addIssue({ code: "custom", path: ["consentCollectedAt"], message: "Enter the date consent was collected." });
 });
 const payloadSchema = z.discriminatedUnion("action", [searchStudentsSchema, createStudentSchema, updateStudentSchema, statusSchema, saveGuardianSchema, removeGuardianSchema, saveConsentSchema]);
-type GuardianInput = z.infer<typeof guardianSchema>;
-
 function dateAtUtcMidnight(value: string) {
   return new Date(`${value}T00:00:00.000Z`);
 }
@@ -97,51 +96,6 @@ async function writeAudit(tx: TransactionClient, schoolId: string, actorUserId: 
   await tx.schoolAuditLog.create({
     data: { schoolId, actorUserId, action, entityType: "Student", entityId, details: details ?? { source: "student_management" } },
   });
-}
-
-async function ensureParentProfile(tx: TransactionClient, schoolId: string, guardian: GuardianInput, phoneE164: string) {
-  const localMembership = await tx.schoolMembership.findFirst({
-    where: { schoolId, user: { is: { phoneE164 } } },
-    include: { parentProfile: true, roles: true, user: { select: { status: true, email: true } } },
-  });
-  if (localMembership) {
-    if (localMembership.user.status !== "ACTIVE") throw new Error("GUARDIAN_CONTACT_CONFLICT");
-    if (!localMembership.roles.some((grant) => grant.role === "PARENT")) throw new Error("GUARDIAN_CONTACT_CONFLICT");
-    if (guardian.email && localMembership.user.email && guardian.email !== localMembership.user.email) throw new Error("GUARDIAN_CONTACT_CONFLICT");
-    if (guardian.email && !localMembership.user.email) {
-      const emailOwner = await tx.user.findUnique({ where: { email: guardian.email }, select: { id: true } });
-      if (emailOwner && emailOwner.id !== localMembership.userId) throw new Error("GUARDIAN_CONTACT_CONFLICT");
-      await tx.user.update({ where: { id: localMembership.userId }, data: { email: guardian.email } });
-    }
-    if (localMembership.parentProfile) return localMembership.parentProfile.id;
-    const profile = await tx.parentProfile.create({ data: { schoolId, membershipId: localMembership.id } });
-    return profile.id;
-  }
-
-  const existingUser = await tx.user.findUnique({
-    where: { phoneE164 },
-    select: { id: true, email: true, passwordHash: true, status: true },
-  });
-  if (existingUser && (existingUser.status !== "ACTIVE" || existingUser.passwordHash)) {
-    throw new Error("GUARDIAN_CONTACT_CONFLICT");
-  }
-
-  if (guardian.email) {
-    const emailOwner = await tx.user.findUnique({ where: { email: guardian.email }, select: { id: true } });
-    if (emailOwner && emailOwner.id !== existingUser?.id) throw new Error("GUARDIAN_CONTACT_CONFLICT");
-    if (existingUser?.email && existingUser.email !== guardian.email) throw new Error("GUARDIAN_CONTACT_CONFLICT");
-  }
-
-  if (existingUser && guardian.email && !existingUser.email) {
-    await tx.user.update({ where: { id: existingUser.id }, data: { email: guardian.email } });
-  }
-  const user = existingUser ?? await tx.user.create({
-    data: { fullName: guardian.fullName, email: guardian.email, phoneE164, passwordHash: null },
-  });
-  const membership = await tx.schoolMembership.create({ data: { schoolId, userId: user.id, status: "INVITED", invitedAt: new Date() } });
-  await tx.schoolMembershipRole.create({ data: { schoolId, membershipId: membership.id, role: "PARENT" } });
-  const profile = await tx.parentProfile.create({ data: { schoolId, membershipId: membership.id } });
-  return profile.id;
 }
 
 export async function POST(request: Request) {

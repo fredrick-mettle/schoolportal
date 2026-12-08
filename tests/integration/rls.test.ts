@@ -767,4 +767,159 @@ describe("PostgreSQL tenant isolation policies", () => {
       await db.close();
     }
   });
+
+  /**
+   * An import record is the school's own account of what it uploaded: which file, how
+   * many pupils it added, and which rows it refused. Two schools importing on the same
+   * day must not see each other's register, and the counts on a job must add up even if
+   * the code that wrote them had a bug.
+   */
+  it("keeps a school's import record, and its rows, inside that school", async () => {
+    const db = await createMigratedDatabase();
+    const jobOne = "51515151-5151-4551-8551-515151515151";
+    const jobTwo = "52525252-5252-4552-8552-525252525252";
+    const membershipOne = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+    const membershipTwo = "ffffffff-ffff-4fff-8fff-fffffffffff2";
+    try {
+      await db.exec(`
+        INSERT INTO "ImportJob"
+          ("id", "schoolId", "createdByMembershipId", "kind", "status", "fileName", "fileBytes", "rowCount", "createdCount", "skippedCount", "failedCount", "startedAt", "completedAt", "createdAt", "updatedAt") VALUES
+          ('${jobOne}', '${schoolOne}', '${membershipOne}', 'STUDENTS', 'COMPLETED', 'tenant-one.csv', 1024, 2, 1, 1, 0, now(), now(), now(), now()),
+          ('${jobTwo}', '${schoolTwo}', '${membershipTwo}', 'STUDENTS', 'COMPLETED', 'tenant-two.csv', 2048, 1, 1, 0, 0, now(), now(), now(), now());
+        INSERT INTO "ImportRow" ("id", "schoolId", "jobId", "rowNumber", "status", "message", "createdAt") VALUES
+          ('53535353-5353-4553-8553-535353535353', '${schoolOne}', '${jobOne}', 2, 'CREATED', 'Added to Basic 1.', now()),
+          ('54545454-5454-4554-8554-545454545454', '${schoolOne}', '${jobOne}', 3, 'SKIPPED', 'Already enrolled.', now()),
+          ('55555555-5555-4555-8555-555555555555', '${schoolTwo}', '${jobTwo}', 2, 'CREATED', 'Added to Basic 2.', now());
+      `);
+
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      const jobs = await db.query<{ id: string; fileName: string }>(`SELECT "id", "fileName" FROM "ImportJob" ORDER BY "id"`);
+      expect(jobs.rows).toEqual([{ id: jobOne, fileName: "tenant-one.csv" }]);
+
+      const rows = await db.query<{ rowNumber: number; status: string }>(`SELECT "rowNumber", "status" FROM "ImportRow" ORDER BY "rowNumber"`);
+      expect(rows.rows).toEqual([
+        { rowNumber: 2, status: "CREATED" },
+        { rowNumber: 3, status: "SKIPPED" },
+      ]);
+
+      // Another school's job is not an error to update, it simply is not there.
+      await db.exec(`UPDATE "ImportJob" SET "fileName" = 'rewritten from outside' WHERE "id" = '${jobTwo}'`);
+      await db.exec(`UPDATE "ImportRow" SET "message" = 'rewritten from outside' WHERE "schoolId" = '${schoolTwo}'`);
+      await db.exec("COMMIT; RESET ROLE;");
+
+      const stored = await db.query<{ id: string; fileName: string }>(`SELECT "id", "fileName" FROM "ImportJob" ORDER BY "id"`);
+      expect(stored.rows).toEqual([
+        { id: jobOne, fileName: "tenant-one.csv" },
+        { id: jobTwo, fileName: "tenant-two.csv" },
+      ]);
+      const storedRows = await db.query<{ message: string }>(`SELECT "message" FROM "ImportRow" WHERE "schoolId" = '${schoolTwo}'`);
+      expect(storedRows.rows).toEqual([{ message: "Added to Basic 2." }]);
+
+      // Writing a job into another school is refused outright rather than ignored.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportJob" ("id", "schoolId", "createdByMembershipId", "kind", "status", "fileName", "fileBytes", "rowCount", "updatedAt")
+          VALUES ('56565656-5656-4556-8556-565656565656', '${schoolTwo}', '${membershipTwo}', 'STUDENTS', 'COMPLETED', 'injected.csv', 10, 0, now());
+        `),
+      ).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // So is writing a row that claims to belong to another school, which is how a
+      // forged import would hide pupils in a workspace nobody at this school can read.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportRow" ("id", "schoolId", "jobId", "rowNumber", "status", "message")
+          VALUES ('57575757-5757-4557-8557-575757575757', '${schoolTwo}', '${jobTwo}', 3, 'CREATED', 'Injected');
+        `),
+      ).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // A verified platform context reads every school's imports: that is the operator
+      // answering "who uploaded what, and when".
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.is_platform_admin', 'true', true);`);
+      const platform = await db.query<{ id: string }>(`SELECT "id" FROM "ImportJob" ORDER BY "id"`);
+      expect(platform.rows.map((row) => row.id)).toEqual([jobOne, jobTwo]);
+      const platformRows = await db.query<{ count: bigint }>(`SELECT count(*)::bigint AS count FROM "ImportRow"`);
+      expect(Number(platformRows.rows[0]?.count)).toBe(3);
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("enforces what an import record may claim about itself", async () => {
+    const db = await createMigratedDatabase();
+    const jobId = "58585858-5858-4558-8558-585858585858";
+    const membershipOne = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1";
+    const jobColumns = `"id", "schoolId", "createdByMembershipId", "kind", "status", "fileName", "fileBytes", "rowCount", "updatedAt"`;
+    try {
+      await db.exec(`
+        INSERT INTO "ImportJob" (${jobColumns})
+        VALUES ('${jobId}', '${schoolOne}', '${membershipOne}', 'STUDENTS', 'COMPLETED', 'basic-1.csv', 512, 2, now());
+      `);
+
+      // The counts have to add up to no more than the rows the file held. A job that
+      // claims it added three pupils from a two-row file is a record nobody can trust.
+      await expect(
+        db.exec(`UPDATE "ImportJob" SET "createdCount" = 3 WHERE "id" = '${jobId}'`),
+      ).rejects.toThrow(/ImportJob_counts_check/);
+
+      // A refusal is only worth keeping if it says why.
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportJob" (${jobColumns})
+          VALUES ('59595959-5959-4559-8559-595959595959', '${schoolOne}', '${membershipOne}', 'STUDENTS', 'FAILED', 'broken.csv', 512, 0, now());
+        `),
+      ).rejects.toThrow(/ImportJob_error_present_check/);
+
+      // And a file is a class register, not a database dump.
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportJob" (${jobColumns})
+          VALUES ('5a5a5a5a-5a5a-455a-855a-5a5a5a5a5a5a', '${schoolOne}', '${membershipOne}', 'STUDENTS', 'COMPLETED', 'huge.csv', 2000000, 0, now());
+        `),
+      ).rejects.toThrow(/ImportJob_file_size_check/);
+
+      // A row that was not added has to explain itself, and a row that was added may
+      // point at the pupil it created — but a refused row may not point at anybody.
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportRow" ("id", "schoolId", "jobId", "rowNumber", "status")
+          VALUES ('5b5b5b5b-5b5b-455b-855b-5b5b5b5b5b5b', '${schoolOne}', '${jobId}', 2, 'FAILED');
+        `),
+      ).rejects.toThrow(/ImportRow_outcome_explained_check/);
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportRow" ("id", "schoolId", "jobId", "rowNumber", "status", "message", "studentId")
+          VALUES ('5c5c5c5c-5c5c-455c-855c-5c5c5c5c5c5c', '${schoolOne}', '${jobId}', 3, 'FAILED', 'Refused', '5d5d5d5d-5d5d-455d-855d-5d5d5d5d5d5d');
+        `),
+      ).rejects.toThrow(/ImportRow_student_reference_check/);
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportRow" ("id", "schoolId", "jobId", "rowNumber", "status", "message")
+          VALUES ('5e5e5e5e-5e5e-455e-855e-5e5e5e5e5e5e', '${schoolOne}', '${jobId}', 0, 'FAILED', 'Refused');
+        `),
+      ).rejects.toThrow(/ImportRow_row_number_check/);
+
+      // One outcome per line of the file: a second row claiming line 2 would make the
+      // report about that file unreadable.
+      await db.exec(`
+        INSERT INTO "ImportRow" ("id", "schoolId", "jobId", "rowNumber", "status", "message")
+        VALUES ('5f5f5f5f-5f5f-455f-855f-5f5f5f5f5f5f', '${schoolOne}', '${jobId}', 2, 'CREATED', 'Added.');
+      `);
+      await expect(
+        db.exec(`
+          INSERT INTO "ImportRow" ("id", "schoolId", "jobId", "rowNumber", "status", "message")
+          VALUES ('60606060-6060-4560-8560-606060606060', '${schoolOne}', '${jobId}', 2, 'SKIPPED', 'Already enrolled.');
+        `),
+      ).rejects.toThrow(/ImportRow_jobId_rowNumber_key/);
+
+      const rows = await db.query<{ rowNumber: number }>(`SELECT "rowNumber" FROM "ImportRow" WHERE "jobId" = '${jobId}'`);
+      expect(rows.rows).toEqual([{ rowNumber: 2 }]);
+    } finally {
+      await db.close();
+    }
+  });
 });

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { AuthContext } from "@/lib/auth/context";
+import { STUDENT_IMPORT_COLUMNS } from "@/server/services/imports";
 import { isPrismaClientGenerated, startAppDatabase, type AppDatabase } from "../helpers/app-database";
 
 /**
@@ -113,6 +114,9 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
   let resultsRoute: typeof import("@/app/api/school/results/route");
   let attendanceExportRoute: typeof import("@/app/api/school/attendance/export/route");
   let feesExportRoute: typeof import("@/app/api/school/fees/export/route");
+  let importsRoute: typeof import("@/app/api/school/imports/route");
+  let importTemplateRoute: typeof import("@/app/api/school/imports/template/route");
+  let importJobRoute: typeof import("@/app/api/school/imports/[jobId]/route");
 
   /** Ids discovered as the workspace is built, shared by the steps below in order. */
   const school: Json = {};
@@ -161,6 +165,9 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
     resultsRoute = await import("@/app/api/school/results/route");
     attendanceExportRoute = await import("@/app/api/school/attendance/export/route");
     feesExportRoute = await import("@/app/api/school/fees/export/route");
+    importsRoute = await import("@/app/api/school/imports/route");
+    importTemplateRoute = await import("@/app/api/school/imports/template/route");
+    importJobRoute = await import("@/app/api/school/imports/[jobId]/route");
   }, 240_000);
 
   /**
@@ -181,7 +188,7 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
     // Filename order is what `migrate deploy` uses, so a migration named out of
     // sequence would apply in the wrong order here too.
     expect(database.migrations).toEqual([...database.migrations].sort());
-    expect(database.migrations[database.migrations.length - 1]).toContain("phase15");
+    expect(database.migrations[database.migrations.length - 1]).toContain("phase16");
   });
 
   it("records that row-level security cannot fire in this harness", async () => {
@@ -1275,6 +1282,327 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
       );
       expect(settings?.absenceAlertsEnabled).toBe(true);
       expect(settings?.absenceAlertDays).toBe(2);
+    });
+  });
+
+  /**
+   * A register arrives as a spreadsheet, and a school will not type it in twice. These
+   * tests drive the upload through its route, so the file cap, the role gate, the
+   * preview/commit pair and the durable job record are all under test together.
+   *
+   * They run last on purpose: an import adds pupils, and the fees, attendance and export
+   * assertions above count the pupils the earlier steps created.
+   */
+  describe("bulk pupil import", () => {
+    const header = STUDENT_IMPORT_COLUMNS.join(",");
+    const fileOf = (...rows: string[]) => [header, ...rows].join("\n");
+
+    /** The two pupils the student-records steps created, plus whatever imports add. */
+    async function pupilCount() {
+      return inSchool(String(school.id), (tx) => tx.student.count({ where: { schoolId: String(school.id) } }));
+    }
+
+    async function upload(payload: Json, request?: Request) {
+      return call(importsRoute.POST, request ?? post("/api/school/imports", payload));
+    }
+
+    async function callJobRoute(jobId: string, request: Request): Promise<CallResult> {
+      const response = await importJobRoute.GET(request, { params: Promise.resolve({ jobId }) });
+      const text = await response.text();
+      return { status: response.status, body: text ? (JSON.parse(text) as Json) : {} };
+    }
+
+    it("downloads a template that holds a header row and no pupil", async () => {
+      const result = await call(importTemplateRoute.GET, get("/api/school/imports/template"));
+      expectStatus(result, 200);
+
+      const text = String(result.body.text ?? "");
+      expect(text).toContain("Admission Number");
+      expect(text).toContain("Guardian 1 Phone");
+      // A template that ships with a sample pupil gets uploaded with the sample still in
+      // it, and then a school has a child called "Example" on its register.
+      expect(text.trim().split(/\r?\n/)).toHaveLength(1);
+    });
+
+    it("refuses an anonymous upload", async () => {
+      signInAs(null);
+      const result = await upload({ action: "run-student-import", fileName: "basic-3.csv", fileText: fileOf(), classId: school.classId, startsOn: dayKey(0) });
+      expectStatus(result, 401);
+    });
+
+    it("refuses a cross-origin upload", async () => {
+      const result = await upload(
+        { action: "run-student-import", fileName: "basic-3.csv", fileText: fileOf(), classId: school.classId, startsOn: dayKey(0) },
+        post("/api/school/imports", { action: "run-student-import", fileName: "basic-3.csv", fileText: fileOf(), classId: school.classId, startsOn: dayKey(0) }, { origin: "https://evil.example" }),
+      );
+      expectStatus(result, 403);
+      expect(result.body.error).toMatch(/cross-origin/i);
+    });
+
+    it("refuses a teacher, who does not own the pupil list", async () => {
+      signInAs(teacherContext());
+      const result = await upload({ action: "run-student-import", fileName: "basic-3.csv", fileText: fileOf(), classId: school.classId, startsOn: dayKey(0) });
+      expectStatus(result, 403);
+      expect(result.body.error).toMatch(/administrator or headteacher/i);
+    });
+
+    it("refuses a file it cannot read, and keeps the refusal on record", async () => {
+      const before = await call(importsRoute.GET, get("/api/school/imports"));
+      expectStatus(before, 200);
+      const pupilsBefore = await pupilCount();
+
+      const result = await upload({
+        action: "run-student-import",
+        fileName: "register.csv",
+        fileText: "Pupil,Contact\nAma Mensah,0244000111\n",
+        classId: school.classId,
+        startsOn: dayKey(0),
+      });
+
+      expectStatus(result, 400);
+      expect(String(result.body.error)).toMatch(/Admission Number/);
+      expect(await pupilCount()).toBe(pupilsBefore);
+
+      const after = await call(importsRoute.GET, get("/api/school/imports"));
+      expectStatus(after, 200);
+      const jobs = after.body.jobs as Json[];
+      expect(jobs.length).toBe((before.body.jobs as Json[]).length + 1);
+      expect(jobs[0]).toMatchObject({ status: "FAILED", fileName: "register.csv", rowCount: 0, createdCount: 0 });
+      expect(String(jobs[0]?.error)).toMatch(/Admission Number/);
+    });
+
+    it("previews a file without writing a pupil or a job", async () => {
+      const pupilsBefore = await pupilCount();
+      const jobsBefore = await call(importsRoute.GET, get("/api/school/imports"));
+
+      const result = await upload({
+        action: "preview-student-import",
+        fileName: "basic-3-intake.csv",
+        fileText: fileOf(
+          "IMP-001,Ama Import,Female,04/05/2016,,Yaw Import,Father,0244111000,,Adjoa Import,Mother,0244111001",
+          "imp-002,Kofi Import,Male,2016-11-02,,Esi Import,Mother,0244111002",
+          "IMP-002,Duplicate Import,,,,,Yaw Import,Father,0244111003",
+        ),
+        classId: school.classId,
+        startsOn: dayKey(-5),
+      });
+
+      expectStatus(result, 200);
+      expect(result.body.message).toBe("Preview: 3 rows read \u2014 2 would be added, 1 could not be added.");
+      expect(result.body.jobId).toBeNull();
+      const outcomes = result.body.outcomes as Json[];
+      expect(outcomes.map((outcome) => outcome.status)).toEqual(["CREATED", "CREATED", "FAILED"]);
+      expect(String(outcomes[2]?.message)).toMatch(/already on line 3/);
+
+      // Nothing was written: the preview rolls its transaction back.
+      expect(await pupilCount()).toBe(pupilsBefore);
+      const jobsAfter = await call(importsRoute.GET, get("/api/school/imports"));
+      expect((jobsAfter.body.jobs as Json[]).length).toBe((jobsBefore.body.jobs as Json[]).length);
+    });
+
+    it("imports pupils and their guardians, and records what it did", async () => {
+      const pupilsBefore = await pupilCount();
+      const text = fileOf(
+        "IMP-001,Ama Import,Female,04/05/2016,Basic 3 A,Yaw Import,Father,0244111000,yaw.import@example.com,Adjoa Import,Mother,0244111001",
+        "IMP-002,Kofi Import,Male,2016-11-02,,Esi Import,Mother,0244111002",
+      );
+
+      const result = await upload({
+        action: "run-student-import",
+        fileName: "basic-3-intake.csv",
+        fileText: text,
+        classId: school.classId,
+        startsOn: dayKey(-5),
+      });
+
+      expectStatus(result, 201);
+      expect(result.body.message).toBe("Import finished: 2 rows read \u2014 2 added.");
+      expect(String(result.body.jobId).length).toBeGreaterThan(0);
+      school.importJobId = result.body.jobId;
+
+      expect(await pupilCount()).toBe(pupilsBefore + 2);
+
+      const rows = await inSchool(String(school.id), async (tx) => {
+        const pupils = await tx.student.findMany({
+          where: { schoolId: String(school.id), admissionNumber: { in: ["IMP-001", "IMP-002"] } },
+          include: {
+            enrollments: { where: { schoolId: String(school.id) } },
+            guardians: { include: { parentProfile: { include: { membership: { include: { user: true, roles: true } } } } } },
+          },
+        });
+        const job = await tx.importJob.findFirst({ where: { schoolId: String(school.id), status: "COMPLETED" }, include: { rows: true } });
+        const audit = await tx.schoolAuditLog.findMany({ where: { schoolId: String(school.id), action: "STUDENT_IMPORT_APPLIED" } });
+        return { pupils, job, audit };
+      });
+
+      const ama = rows.pupils.find((pupil) => pupil.admissionNumber === "IMP-001");
+      const kofi = rows.pupils.find((pupil) => pupil.admissionNumber === "IMP-002");
+      expect(ama?.fullName).toBe("Ama Import");
+      expect(ama?.gender).toBe("FEMALE");
+      // dd/mm/yyyy, the way a Ghanaian register writes it: 4 May, not 5 April.
+      expect(ama?.dateOfBirth?.toISOString().slice(0, 10)).toBe("2016-05-04");
+      expect(kofi?.dateOfBirth?.toISOString().slice(0, 10)).toBe("2016-11-02");
+
+      // The Class column named the same class the form chose, so both routes to a
+      // placement agree; the enrolment is current and inside the active year.
+      expect(ama?.enrollments).toHaveLength(1);
+      expect(ama?.enrollments[0]?.classId).toBe(school.classId);
+      expect(ama?.enrollments[0]?.academicYearId).toBe(school.yearId);
+      expect(ama?.enrollments[0]?.isCurrent).toBe(true);
+      expect(ama?.enrollments[0]?.startsOn.toISOString().slice(0, 10)).toBe(dayKey(-5));
+
+      // Guardian 1 is the primary contact, exactly as the single-pupil form requires.
+      expect(ama?.guardians).toHaveLength(2);
+      expect(ama?.guardians.filter((link) => link.isPrimary)).toHaveLength(1);
+      expect(ama?.guardians.find((link) => link.isPrimary)?.relationship).toBe("Father");
+      expect(kofi?.guardians).toHaveLength(1);
+      expect(kofi?.guardians[0]?.isPrimary).toBe(true);
+
+      // Guardians are invited accounts: they exist, they have a parent role, and they
+      // cannot sign in until they set a password.
+      const invited = (ama?.guardians ?? []).map((link) => link.parentProfile.membership.user);
+      expect(invited.map((user) => user.phoneE164).sort()).toEqual(["+233244111000", "+233244111001"]);
+      expect(invited.every((user) => user.passwordHash === null)).toBe(true);
+      expect(invited.every((user) => user.status === "ACTIVE")).toBe(true);
+      expect(ama?.guardians.every((link) => link.parentProfile.membership.roles.some((role) => role.role === "PARENT"))).toBe(true);
+
+      // The job and its rows are the durable record of the upload.
+      expect(rows.job?.fileName).toBe("basic-3-intake.csv");
+      expect(rows.job?.rowCount).toBe(2);
+      expect(rows.job?.createdCount).toBe(2);
+      expect(rows.job?.skippedCount).toBe(0);
+      expect(rows.job?.failedCount).toBe(0);
+      expect(rows.job?.rows).toHaveLength(2);
+      expect(rows.job?.rows.every((row) => row.status === "CREATED")).toBe(true);
+      expect(String(rows.job?.rows[0]?.message)).toMatch(/Added to Basic 3 A with 2 guardians/);
+      expect(rows.audit).toHaveLength(1);
+      expect(rows.audit[0]?.entityId).toBe(rows.job?.id);
+    });
+
+    it("reads a past import back, row by row", async () => {
+      const result = await callJobRoute(String(school.importJobId), get(`/api/school/imports/${String(school.importJobId)}`));
+      expectStatus(result, 200);
+
+      const job = result.body.job as Json;
+      expect(job).toMatchObject({ status: "COMPLETED", rowCount: 2, createdCount: 2, failedCount: 0 });
+      expect(String(job.startedBy).length).toBeGreaterThan(0);
+      const rows = job.rows as Json[];
+      expect(rows.map((row) => row.status)).toEqual(["CREATED", "CREATED"]);
+      expect(rows.map((row) => row.label)).toEqual(["Ama Import", "Kofi Import"]);
+    });
+
+    it("skips a row whose admission number is already enrolled", async () => {
+      const pupilsBefore = await pupilCount();
+      const result = await upload({
+        action: "run-student-import",
+        fileName: "basic-3-intake-again.csv",
+        fileText: fileOf(
+          "IMP-001,Ama Import,Female,04/05/2016,,Yaw Import,Father,0244111000",
+          "IMP-003,Yaa Import,Female,,,Esi Import,Mother,0244111004",
+        ),
+        classId: school.classId,
+        startsOn: dayKey(-5),
+      });
+
+      expectStatus(result, 201);
+      expect(result.body.message).toBe("Import finished: 2 rows read \u2014 1 added, 1 skipped.");
+      // Re-uploading a register is a normal thing to do; it must not fail on the second
+      // pass, and it must not duplicate a pupil.
+      expect(await pupilCount()).toBe(pupilsBefore + 1);
+      const outcomes = result.body.outcomes as Json[];
+      expect(outcomes[0]?.status).toBe("SKIPPED");
+      expect(String(outcomes[0]?.message)).toMatch(/already enrolled as Ama Import/);
+      expect(outcomes[0]?.studentId).toBeTruthy();
+    });
+
+    it("carries on past rows it cannot write", async () => {
+      const pupilsBefore = await pupilCount();
+      const result = await upload({
+        action: "run-student-import",
+        fileName: "basic-3-mixed.csv",
+        // Row 1 is fine. Row 2 has no name in the file, so it is refused before any
+        // write. Row 3 names the class teacher's phone as a guardian: that account has a
+        // password and a staff role, so it can never be re-pointed at a pupil. Row 4
+        // names a class that does not exist.
+        fileText: fileOf(
+          "IMP-010,Kwesi Good,Male,,,Kojo Good,Father,0244111010",
+          "IMP-011,,,,,Kojo Good,Father,0244111011",
+          "IMP-012,Afua Conflict,Female,,,Kwame Mensah,Class Teacher,0244000222",
+          "IMP-013,Ako Wrongclass,Male,,Basic 9 Z,Kojo Good,Father,0244111013",
+        ),
+        classId: school.classId,
+        startsOn: dayKey(-5),
+      });
+
+      expectStatus(result, 201);
+      expect(result.body).toMatchObject({ rowCount: 4, created: 1, skipped: 0, failed: 3 });
+      expect(await pupilCount()).toBe(pupilsBefore + 1);
+
+      const outcomes = result.body.outcomes as Json[];
+      expect(outcomes.map((outcome) => outcome.status)).toEqual(["CREATED", "FAILED", "FAILED", "FAILED"]);
+      expect(String(outcomes[1]?.message)).toMatch(/Full name is missing/);
+      expect(String(outcomes[2]?.message)).toMatch(/guardian on this row could not be linked/i);
+      expect(String(outcomes[3]?.message)).toMatch(/No active class called "Basic 9 Z"/);
+
+      // A partial import still finished: the job says how much of it landed.
+      const job = await inSchool(String(school.id), (tx) =>
+        tx.importJob.findFirst({ where: { schoolId: String(school.id), fileName: "basic-3-mixed.csv" }, include: { rows: true } }),
+      );
+      expect(job?.status).toBe("COMPLETED");
+      expect(job?.createdCount).toBe(1);
+      expect(job?.failedCount).toBe(3);
+      expect(job?.rows).toHaveLength(4);
+      expect(job?.rows.every((row) => row.message !== null)).toBe(true);
+
+      // The refused rows wrote nothing at all: no half-created pupil, no orphan account.
+      const leftovers = await inSchool(String(school.id), async (tx) => ({
+        pupils: await tx.student.count({ where: { schoolId: String(school.id), admissionNumber: { in: ["IMP-011", "IMP-012", "IMP-013"] } } }),
+        accounts: await tx.user.count({ where: { phoneE164: { in: ["+233244111011", "+233244111013"] } } }),
+        teacher: await tx.user.findUnique({ where: { email: "kwame.teacher@example.com" }, select: { fullName: true, passwordHash: true } }),
+      }));
+      expect(leftovers.pupils).toBe(0);
+      expect(leftovers.accounts).toBe(0);
+      expect(leftovers.teacher?.fullName).toBe("Kwame Mensah");
+      expect(String(leftovers.teacher?.passwordHash).startsWith("$2")).toBe(true);
+    });
+
+    it("refuses an enrolment date outside the active academic year", async () => {
+      const pupilsBefore = await pupilCount();
+      const result = await upload({
+        action: "run-student-import",
+        fileName: "basic-3-late.csv",
+        fileText: fileOf("IMP-020,Ama Late,Female"),
+        classId: school.classId,
+        // The year created in setup runs from 90 days ago to 180 days from now.
+        startsOn: dayKey(400),
+      });
+
+      expectStatus(result, 400);
+      expect(String(result.body.error)).toMatch(/enrolment date must fall inside/i);
+      expect(await pupilCount()).toBe(pupilsBefore);
+    });
+
+    it("refuses a class from another school", async () => {
+      const result = await upload({
+        action: "run-student-import",
+        fileName: "basic-3-elsewhere.csv",
+        fileText: fileOf("IMP-021,Ama Elsewhere,Female"),
+        classId: randomUUID(),
+        startsOn: dayKey(-5),
+      });
+      expectStatus(result, 404);
+      expect(String(result.body.error)).toMatch(/active class/i);
+    });
+
+    it("shows one school none of another school's imports", async () => {
+      signInAs(otherAdminContext());
+
+      const history = await call(importsRoute.GET, get("/api/school/imports"));
+      expectStatus(history, 200);
+      expect(history.body.jobs as Json[]).toHaveLength(0);
+
+      const detail = await callJobRoute(String(school.importJobId), get(`/api/school/imports/${String(school.importJobId)}`));
+      expectStatus(detail, 404);
     });
   });
 });

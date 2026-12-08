@@ -194,6 +194,8 @@ model School {
   calendarEvents CalendarEvent[]
   auditEntries SchoolAuditLog[]
   notifications NotificationOutbox[]
+  importJobs   ImportJob[]
+  importRows   ImportRow[]
 
   @@index([status, createdAt])
 }
@@ -240,6 +242,7 @@ model SchoolMembership {
   reversedPayments FeePayment[] @relation("PaymentReverser")
   uploadedStudentPhotos StudentPhoto[] @relation("StudentPhotoUploader")
   recordedStudentConsents Student[] @relation("StudentConsentRecorder")
+  createdImportJobs ImportJob[]     @relation("ImportJobCreator")
 
   @@unique([schoolId, userId])
   @@unique([id, schoolId])
@@ -428,6 +431,7 @@ model Student {
   photos StudentPhoto[]
   invoices        StudentInvoice[]
   payments        FeePayment[]
+  importRows      ImportRow[]       @relation("ImportRowStudent")
 
   @@unique([schoolId, admissionNumber])
   @@unique([id, schoolId])
@@ -907,5 +911,65 @@ model NotificationOutbox {
   @@index([status, createdAt])
   @@index([kind, createdAt])
   @@index([userId, createdAt])
+  @@index([schoolId, createdAt])
+}
+
+/// One uploaded file, and what came of it. A job is the durable record of a bulk
+/// import: it keeps the file name and size, the outcome counts, and the reason for
+/// failure, so an administrator can come back later and see what happened.
+model ImportJob {
+  id                    String    @id @default(uuid()) @db.Uuid
+  schoolId              String    @db.Uuid
+  /// The membership that uploaded the file. Restricting the delete keeps the record
+  /// of who imported what, even after the person leaves the workspace.
+  createdByMembershipId String    @db.Uuid
+  /// What the file describes.
+  kind                  String
+  status                String    @default("PENDING")
+  fileName              String
+  fileBytes             Int
+  /// Data rows in the file, once it has been read.
+  rowCount              Int       @default(0)
+  createdCount          Int       @default(0)
+  /// Rows deliberately left alone: a pupil who is already enrolled, a mark already
+  /// recorded. Skipping is a successful outcome, not an error.
+  skippedCount          Int       @default(0)
+  failedCount           Int       @default(0)
+  /// Why the whole file was refused, when it was.
+  error                 String?
+  startedAt             DateTime?
+  completedAt           DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+  school                School    @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  createdBy             SchoolMembership @relation("ImportJobCreator", fields: [createdByMembershipId, schoolId], references: [id, schoolId], onDelete: Restrict, onUpdate: Cascade)
+  rows                  ImportRow[]
+
+  @@unique([id, schoolId])
+  @@index([schoolId, createdAt])
+  @@index([schoolId, status])
+}
+
+/// The outcome of one data row of one import. Rows are kept for every outcome so a
+/// refusal can be read back to the person who uploaded the file, line by line.
+model ImportRow {
+  id        String   @id @default(uuid()) @db.Uuid
+  schoolId  String   @db.Uuid
+  jobId     String   @db.Uuid
+  /// The line number in the file, counting the header as line 1.
+  rowNumber Int
+  status    String
+  /// What happened, in words a head teacher can act on.
+  message   String?
+  /// The pupil this row refers to, when there is one to point at.
+  studentId String?  @db.Uuid
+  createdAt DateTime @default(now())
+  school    School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  job       ImportJob @relation(fields: [jobId, schoolId], references: [id, schoolId], onDelete: Cascade, onUpdate: Cascade)
+  student   Student? @relation("ImportRowStudent", fields: [studentId, schoolId], references: [id, schoolId], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([jobId, rowNumber])
+  @@unique([id, schoolId])
+  @@index([jobId, status])
   @@index([schoolId, createdAt])
 }
