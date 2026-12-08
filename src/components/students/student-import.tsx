@@ -181,7 +181,7 @@ export function StudentImport({ data }: Props) {
     // The pupil list this screen came from has just changed, and so has the history.
     router.refresh();
     try {
-      const response = await fetch("/api/school/imports");
+      const response = await fetch("/api/school/imports?kind=students");
       const history = (await response.json().catch(() => null)) as { jobs?: JobSummary[] } | null;
       if (response.ok && history?.jobs) setJobs(history.jobs);
     } catch {
@@ -447,13 +447,13 @@ export function StudentImport({ data }: Props) {
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
         <h2 className="text-base font-bold text-slate-900">Recent imports</h2>
         <p className="mt-1 text-xs leading-5 text-slate-600">
-          Every file this school uploaded, and what came of it. {data.pupilCount} pupil
+          Every pupil file this school uploaded, and what came of it. {data.pupilCount} pupil
           {data.pupilCount === 1 ? "" : "s"} are on the register today.
         </p>
 
         {jobs.length === 0 ? (
           <p className="mt-4 rounded-xl border border-dashed border-slate-200 p-4 text-xs text-slate-500">
-            No file has been uploaded in this school yet.
+            No pupil file has been uploaded in this school yet.
           </p>
         ) : (
           <ul className="mt-4 space-y-2">

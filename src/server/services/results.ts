@@ -2,42 +2,26 @@ import type { SchoolRole } from "@/lib/roles";
 import { accraDateKey } from "@/lib/format";
 import { calculateWeightedTermResult, formatGradePercent } from "@/lib/grading";
 import { withTenantContext } from "@/lib/tenancy/context";
+import {
+  getActiveTermWithNames,
+  listAssignedCourses,
+  listTermAssessments,
+  type AssignedCourseRow,
+  type TermAssessmentRow,
+} from "@/server/services/assessment-gates";
 
 type ActiveYearRow = {
   id: string;
   name: string;
 };
 
-type ActiveTermRow = {
-  id: string;
-  name: string;
-  academicYearId: string;
-  academicYearName: string;
-  startsOn: string;
-  endsOn: string;
-};
 
 type GradeBandRow = {
   label: string;
   minimumBasisPoints: number;
 };
 
-type CourseRow = {
-  classId: string;
-  className: string;
-  classStream: string;
-  subjectId: string;
-  subjectName: string;
-};
 
-type AssessmentRow = {
-  id: string;
-  title: string;
-  assessmentDate: string;
-  maxScore: string;
-  weightBasisPoints: number;
-  scoreCount: number;
-};
 
 type RosterRow = {
   studentId: string;
@@ -126,24 +110,7 @@ export async function getResultsWorkspace({
       LIMIT 1
     `;
     const activeYear = activeYearRows[0] ?? null;
-    const termRows = await tx.$queryRaw<ActiveTermRow[]>`
-      SELECT
-        term."id",
-        term."name",
-        term."academicYearId",
-        year."name" AS "academicYearName",
-        term."startsOn"::text AS "startsOn",
-        term."endsOn"::text AS "endsOn"
-      FROM "Term" AS term
-      JOIN "AcademicYear" AS year
-        ON year."id" = term."academicYearId" AND year."schoolId" = term."schoolId"
-      WHERE term."schoolId" = ${schoolId}::uuid
-        AND term."status" = 'ACTIVE'
-        AND year."status" = 'ACTIVE'
-      ORDER BY term."startsOn" DESC
-      LIMIT 1
-    `;
-    const activeTerm = termRows[0] ?? null;
+    const activeTerm = await getActiveTermWithNames(tx, schoolId);
     const today = accraDateKey();
     const defaultAssessmentDate = activeTerm
       ? today < activeTerm.startsOn ? activeTerm.startsOn : today > activeTerm.endsOn ? activeTerm.endsOn : today
@@ -174,56 +141,30 @@ export async function getResultsWorkspace({
       : [];
     const gradeScaleLocked = gradeBands.length > 0 && gradeScoreRows[0]?.hasScores === true;
 
-    let courses: CourseRow[] = [];
+    let courses: AssignedCourseRow[] = [];
     if (activeTerm && (isSchoolLeader || roles.includes("TEACHER"))) {
-      courses = await tx.$queryRaw<CourseRow[]>`
-        SELECT DISTINCT
-          school_class."id" AS "classId",
-          school_class."name" AS "className",
-          school_class."stream" AS "classStream",
-          subject."id" AS "subjectId",
-          subject."name" AS "subjectName"
-        FROM "ClassSubjectAssignment" AS assignment
-        JOIN "SchoolClass" AS school_class
-          ON school_class."id" = assignment."classId" AND school_class."schoolId" = assignment."schoolId"
-        JOIN "Subject" AS subject
-          ON subject."id" = assignment."subjectId" AND subject."schoolId" = assignment."schoolId"
-        JOIN "TeacherProfile" AS teacher
-          ON teacher."id" = assignment."teacherProfileId" AND teacher."schoolId" = assignment."schoolId"
-        WHERE assignment."schoolId" = ${schoolId}::uuid
-          AND assignment."academicYearId" = ${activeTerm.academicYearId}::uuid
-          AND school_class."isActive" = true
-          AND subject."isActive" = true
-          AND (${isSchoolLeader}::boolean = true OR teacher."membershipId" = ${membershipId}::uuid)
-        ORDER BY school_class."name", school_class."stream", subject."name"
-      `;
+      courses = await listAssignedCourses({
+        tx,
+        schoolId,
+        membershipId,
+        academicYearId: activeTerm.academicYearId,
+        isSchoolLeader,
+      });
     }
 
     const selectedCourse = courses.find((course) => course.classId === requestedClassId && course.subjectId === requestedSubjectId)
       ?? courses[0]
       ?? null;
-    let assessments: AssessmentRow[] = [];
+    let assessments: TermAssessmentRow[] = [];
     let tooManyAssessments = false;
     if (activeTerm && selectedCourse) {
-      const assessmentRows = await tx.$queryRaw<AssessmentRow[]>`
-        SELECT
-          assessment."id",
-          assessment."title",
-          assessment."assessmentDate"::text AS "assessmentDate",
-          assessment."maxScore"::text AS "maxScore",
-          assessment."weightBasisPoints",
-          COUNT(score."id")::int AS "scoreCount"
-        FROM "Assessment" AS assessment
-        LEFT JOIN "AssessmentScore" AS score
-          ON score."assessmentId" = assessment."id" AND score."schoolId" = assessment."schoolId"
-        WHERE assessment."schoolId" = ${schoolId}::uuid
-          AND assessment."classId" = ${selectedCourse.classId}::uuid
-          AND assessment."subjectId" = ${selectedCourse.subjectId}::uuid
-          AND assessment."termId" = ${activeTerm.id}::uuid
-        GROUP BY assessment."id"
-        ORDER BY assessment."assessmentDate" DESC, assessment."createdAt" DESC
-        LIMIT 101
-      `;
+      const assessmentRows = await listTermAssessments({
+        tx,
+        schoolId,
+        classId: selectedCourse.classId,
+        subjectId: selectedCourse.subjectId,
+        termId: activeTerm.id,
+      });
       tooManyAssessments = assessmentRows.length > 100;
       assessments = assessmentRows.slice(0, 100);
     }

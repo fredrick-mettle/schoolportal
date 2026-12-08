@@ -535,6 +535,7 @@ model Assessment {
   term                   Term            @relation(fields: [termId, schoolId], references: [id, schoolId], onDelete: Restrict)
   createdBy              SchoolMembership @relation("AssessmentCreator", fields: [createdByMembershipId, schoolId], references: [id, schoolId], onDelete: Restrict)
   scores                 AssessmentScore[]
+  importJobs             ImportJob[]     @relation("ImportJobAssessment")
 
   @@unique([id, schoolId])
   @@unique([schoolId, classId, subjectId, termId, title])
@@ -937,17 +938,23 @@ model ImportJob {
   failedCount           Int       @default(0)
   /// Why the whole file was refused, when it was.
   error                 String?
+  /// The assessment a marks file was poured into. Null for a pupil register, and the
+  /// database CHECK ties the two together: a `MARKS` job names its assessment and a
+  /// `STUDENTS` job does not, so the history can always say what changed.
+  assessmentId          String?   @db.Uuid
   startedAt             DateTime?
   completedAt           DateTime?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
   school                School    @relation(fields: [schoolId], references: [id], onDelete: Cascade)
   createdBy             SchoolMembership @relation("ImportJobCreator", fields: [createdByMembershipId, schoolId], references: [id, schoolId], onDelete: Restrict, onUpdate: Cascade)
+  assessment            Assessment? @relation("ImportJobAssessment", fields: [assessmentId, schoolId], references: [id, schoolId], onDelete: Cascade, onUpdate: Cascade)
   rows                  ImportRow[]
 
   @@unique([id, schoolId])
   @@index([schoolId, createdAt])
   @@index([schoolId, status])
+  @@index([schoolId, assessmentId])
 }
 
 /// The outcome of one data row of one import. Rows are kept for every outcome so a
