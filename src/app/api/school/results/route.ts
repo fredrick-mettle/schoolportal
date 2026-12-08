@@ -8,6 +8,15 @@ import { isUniqueConflict } from "@/lib/db/errors";
 import { assessmentMarkToDecimal, ASSESSMENT_MARK_PATTERN, parseAssessmentMark } from "@/lib/assessment-marks";
 import { ASSESSMENT_WEIGHT_PATTERN, calculateWeightedTermResult, formatAssessmentWeight, MINIMUM_GRADE_PERCENT_PATTERN, parseAssessmentWeight, parseMinimumGradePercent } from "@/lib/grading";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
+import {
+  getActiveTerm,
+  getAssessmentRoster,
+  getFinalization,
+  getFinalizationById,
+  isAssignedCourse,
+  lockAcademicYearStatus,
+  lockAssessmentForScoring,
+} from "@/server/services/assessment-gates";
 
 export const runtime = "nodejs";
 
@@ -123,27 +132,6 @@ class ResultsActionError extends Error {
   }
 }
 
-type ActiveTermRow = { id: string; academicYearId: string; startsOn: string; endsOn: string };
-type LockedAssessmentRow = {
-  id: string;
-  classId: string;
-  subjectId: string;
-  termId: string;
-  assessmentDate: string;
-  maxScore: string;
-  academicYearId: string;
-  termStatus: string;
-};
-type FinalizationRow = {
-  id: string;
-  status: "FINALIZED" | "REOPENED";
-  classId: string;
-  subjectId: string;
-  termId: string;
-  academicYearId: string;
-  publishedAt: string | null;
-  signedOffAt: string | null;
-};
 type GradeBandRow = { label: string; minimumBasisPoints: number };
 type TermScoreRow = {
   studentId: string;
@@ -153,97 +141,6 @@ type TermScoreRow = {
   weightBasisPoints: number;
   score: string | null;
 };
-
-async function getActiveTerm(tx: TransactionClient, schoolId: string) {
-  const rows = await tx.$queryRaw<ActiveTermRow[]>`
-    SELECT
-      term."id",
-      term."academicYearId",
-      term."startsOn"::text AS "startsOn",
-      term."endsOn"::text AS "endsOn"
-    FROM "Term" AS term
-    JOIN "AcademicYear" AS year
-      ON year."id" = term."academicYearId" AND year."schoolId" = term."schoolId"
-    WHERE term."schoolId" = ${schoolId}::uuid
-      AND term."status" = 'ACTIVE'
-      AND year."status" = 'ACTIVE'
-    ORDER BY term."startsOn" DESC
-    LIMIT 1
-  `;
-  return rows[0] ?? null;
-}
-
-async function isAssignedCourse({ tx, schoolId, membershipId, academicYearId, classId, subjectId, isSchoolLeader }: {
-  tx: TransactionClient;
-  schoolId: string;
-  membershipId: string;
-  academicYearId: string;
-  classId: string;
-  subjectId: string;
-  isSchoolLeader: boolean;
-}) {
-  const rows = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT assignment."id"
-    FROM "ClassSubjectAssignment" AS assignment
-    JOIN "SchoolClass" AS school_class
-      ON school_class."id" = assignment."classId" AND school_class."schoolId" = assignment."schoolId"
-    JOIN "Subject" AS subject
-      ON subject."id" = assignment."subjectId" AND subject."schoolId" = assignment."schoolId"
-    JOIN "TeacherProfile" AS teacher
-      ON teacher."id" = assignment."teacherProfileId" AND teacher."schoolId" = assignment."schoolId"
-    WHERE assignment."schoolId" = ${schoolId}::uuid
-      AND assignment."academicYearId" = ${academicYearId}::uuid
-      AND assignment."classId" = ${classId}::uuid
-      AND assignment."subjectId" = ${subjectId}::uuid
-      AND school_class."isActive" = true
-      AND subject."isActive" = true
-      AND (${isSchoolLeader}::boolean = true OR teacher."membershipId" = ${membershipId}::uuid)
-    LIMIT 1
-  `;
-  return rows.length > 0;
-}
-
-async function getFinalization(tx: TransactionClient, schoolId: string, classId: string, subjectId: string, termId: string, forUpdate = false) {
-  const rows = forUpdate
-    ? await tx.$queryRaw<FinalizationRow[]>`
-        SELECT "id", "status", "classId", "subjectId", "termId", "academicYearId",
-          "publishedAt"::text AS "publishedAt", "signedOffAt"::text AS "signedOffAt"
-        FROM "TermResultFinalization"
-        WHERE "schoolId" = ${schoolId}::uuid
-          AND "classId" = ${classId}::uuid
-          AND "subjectId" = ${subjectId}::uuid
-          AND "termId" = ${termId}::uuid
-        FOR UPDATE
-      `
-    : await tx.$queryRaw<FinalizationRow[]>`
-        SELECT "id", "status", "classId", "subjectId", "termId", "academicYearId",
-          "publishedAt"::text AS "publishedAt", "signedOffAt"::text AS "signedOffAt"
-        FROM "TermResultFinalization"
-        WHERE "schoolId" = ${schoolId}::uuid
-          AND "classId" = ${classId}::uuid
-          AND "subjectId" = ${subjectId}::uuid
-          AND "termId" = ${termId}::uuid
-      `;
-  return rows[0] ?? null;
-}
-
-async function getFinalizationById(tx: TransactionClient, schoolId: string, finalizationId: string, forUpdate = false) {
-  const rows = forUpdate
-    ? await tx.$queryRaw<FinalizationRow[]>`
-        SELECT "id", "status", "classId", "subjectId", "termId", "academicYearId",
-          "publishedAt"::text AS "publishedAt", "signedOffAt"::text AS "signedOffAt"
-        FROM "TermResultFinalization"
-        WHERE "id" = ${finalizationId}::uuid AND "schoolId" = ${schoolId}::uuid
-        FOR UPDATE
-      `
-    : await tx.$queryRaw<FinalizationRow[]>`
-        SELECT "id", "status", "classId", "subjectId", "termId", "academicYearId",
-          "publishedAt"::text AS "publishedAt", "signedOffAt"::text AS "signedOffAt"
-        FROM "TermResultFinalization"
-        WHERE "id" = ${finalizationId}::uuid AND "schoolId" = ${schoolId}::uuid
-      `;
-  return rows[0] ?? null;
-}
 
 async function writeAudit(tx: TransactionClient, schoolId: string, actorUserId: string, action: string, entityType: string, entityId: string, details: Record<string, string | number | boolean>) {
   await tx.schoolAuditLog.create({
@@ -414,6 +311,10 @@ export async function POST(request: Request) {
             )
           `;
         }
+        // Thirteen columns, thirteen expressions: `createdAt` is in the column list, so
+        // it has to be in the value tuple too. PostgreSQL counts them and refuses the
+        // statement when they disagree (42601), whatever the column's default is — which
+        // is what made every attempt to finalize results fail until this was caught.
         const entryRows = entries.map((entry) => Prisma.sql`(
           ${randomUUID()}::uuid,
           ${context.schoolId}::uuid,
@@ -426,7 +327,8 @@ export async function POST(request: Request) {
           ${entry.missingCount},
           ${entry.averageBasisPoints},
           ${entry.gradeLabel},
-          ${entry.status}
+          ${entry.status},
+          NOW()
         )`);
         await tx.$executeRaw(Prisma.sql`
           INSERT INTO "TermResultFinalizationEntry" (
@@ -718,33 +620,10 @@ export async function POST(request: Request) {
         return { message: "Assessment created. Enter student marks when ready.", assessmentId: id };
       }
 
-      const lockedAssessments = await tx.$queryRaw<LockedAssessmentRow[]>`
-        SELECT
-          assessment."id",
-          assessment."classId",
-          assessment."subjectId",
-          assessment."termId",
-          assessment."assessmentDate"::text AS "assessmentDate",
-          assessment."maxScore"::text AS "maxScore",
-          term."academicYearId",
-          term."status" AS "termStatus"
-        FROM "Assessment" AS assessment
-        JOIN "Term" AS term
-          ON term."id" = assessment."termId" AND term."schoolId" = assessment."schoolId"
-        WHERE assessment."id" = ${payload.assessmentId}::uuid
-          AND assessment."schoolId" = ${context.schoolId}::uuid
-        FOR UPDATE OF assessment
-      `;
-      const assessment = lockedAssessments[0];
+      const assessment = await lockAssessmentForScoring(tx, context.schoolId, payload.assessmentId);
       if (!assessment) throw new ResultsActionError(404, "Assessment not found in this school.");
-      const lockedYears = await tx.$queryRaw<Array<{ status: string }>>`
-        SELECT "status"
-        FROM "AcademicYear"
-        WHERE "id" = ${assessment.academicYearId}::uuid
-          AND "schoolId" = ${context.schoolId}::uuid
-        FOR UPDATE
-      `;
-      if (assessment.termStatus !== "ACTIVE" || lockedYears[0]?.status !== "ACTIVE") {
+      const yearStatus = await lockAcademicYearStatus(tx, context.schoolId, assessment.academicYearId);
+      if (assessment.termStatus !== "ACTIVE" || yearStatus !== "ACTIVE") {
         throw new ResultsActionError(409, "Scores can only be entered or corrected while the assessment term and academic year are active.");
       }
       const assigned = await isAssignedCourse({
@@ -766,21 +645,13 @@ export async function POST(request: Request) {
         if (scoreHundredths > maximumHundredths) throw new ResultsActionError(400, "A score cannot be greater than the assessment maximum.");
         return { studentId: entry.studentId, score: assessmentMarkToDecimal(scoreHundredths) };
       });
-      const roster = await tx.$queryRaw<Array<{ studentId: string }>>`
-        SELECT enrollment."studentId"
-        FROM "StudentEnrollment" AS enrollment
-        JOIN "Student" AS student
-          ON student."id" = enrollment."studentId" AND student."schoolId" = enrollment."schoolId"
-        WHERE enrollment."schoolId" = ${context.schoolId}::uuid
-          AND enrollment."classId" = ${assessment.classId}::uuid
-          AND enrollment."academicYearId" = ${assessment.academicYearId}::uuid
-          AND enrollment."status" = 'ACTIVE'
-          AND enrollment."isCurrent" = true
-          AND enrollment."startsOn" <= ${assessment.assessmentDate}::date
-          AND (enrollment."endsOn" IS NULL OR enrollment."endsOn" >= ${assessment.assessmentDate}::date)
-          AND student."status" = 'ACTIVE'
-        LIMIT 501
-      `;
+      const roster = await getAssessmentRoster({
+        tx,
+        schoolId: context.schoolId,
+        classId: assessment.classId,
+        academicYearId: assessment.academicYearId,
+        assessmentDate: assessment.assessmentDate,
+      });
       if (roster.length > 500) throw new ResultsActionError(400, "This class exceeds the 500-student score batch limit. No marks were saved.");
       const eligibleStudents = new Set(roster.map((entry) => entry.studentId));
       if (normalizedScores.some((entry) => !eligibleStudents.has(entry.studentId))) {

@@ -96,6 +96,11 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   ASSESSMENT_CREATED: { label: "Assessment created", group: "results" },
   ASSESSMENT_SCORES_SAVED: { label: "Assessment marks saved", group: "results" },
   ASSESSMENT_WEIGHT_UPDATED: { label: "Assessment weight changed", group: "results" },
+  // A spreadsheet of marks, which is the same act as typing them and is recorded next
+  // to it: a headteacher asking how 40 marks appeared should not have to know whether
+  // they arrived one at a time or in a file.
+  MARKS_IMPORT_APPLIED: { label: "Marks file imported", group: "results" },
+  MARKS_IMPORT_REJECTED: { label: "Marks import file rejected", group: "results" },
   GRADE_SCALE_UPDATED: { label: "Grading scale updated", group: "results" },
   TERM_RESULTS_FINALIZED: { label: "Term results finalized", group: "results" },
   TERM_RESULTS_REOPENED: { label: "Term results reopened for editing", group: "results" },
@@ -177,6 +182,8 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   fileName: "File",
   rowCount: "Rows in the file",
   createdCount: "Pupils added",
+  savedCount: "Marks saved",
+  assessmentTitle: "Assessment",
   skippedCount: "Rows skipped",
   failedCount: "Rows refused",
   reason: "Reason",

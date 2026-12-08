@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { AuthContext } from "@/lib/auth/context";
-import { STUDENT_IMPORT_COLUMNS } from "@/server/services/imports";
+import { MARKS_IMPORT_COLUMNS, STUDENT_IMPORT_COLUMNS } from "@/server/services/imports";
 import { isPrismaClientGenerated, startAppDatabase, type AppDatabase } from "../helpers/app-database";
 
 /**
@@ -184,11 +184,11 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
   });
 
   it("applies every migration to a clean PostgreSQL server", () => {
-    expect(database.migrations.length).toBeGreaterThanOrEqual(9);
+    expect(database.migrations.length).toBeGreaterThanOrEqual(10);
     // Filename order is what `migrate deploy` uses, so a migration named out of
     // sequence would apply in the wrong order here too.
     expect(database.migrations).toEqual([...database.migrations].sort());
-    expect(database.migrations[database.migrations.length - 1]).toContain("phase16");
+    expect(database.migrations[database.migrations.length - 1]).toContain("phase17");
   });
 
   it("records that row-level security cannot fire in this harness", async () => {
@@ -1603,6 +1603,501 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
 
       const detail = await callJobRoute(String(school.importJobId), get(`/api/school/imports/${String(school.importJobId)}`));
       expectStatus(detail, 404);
+    });
+  });
+
+  describe("bulk marks import", () => {
+    const marksHeader = MARKS_IMPORT_COLUMNS.join(",");
+    const marksFileOf = (...rows: string[]) => [marksHeader, ...rows].join("\n");
+
+    async function uploadMarks(payload: Json, request?: Request) {
+      return call(importsRoute.POST, request ?? post("/api/school/imports", payload));
+    }
+
+    /** The job route reads its id from the route context, not from the URL. */
+    async function callMarksJobRoute(jobId: string): Promise<CallResult> {
+      const response = await importJobRoute.GET(get(`/api/school/imports/${jobId}`), { params: Promise.resolve({ jobId }) });
+      const text = await response.text();
+      return { status: response.status, body: text ? (JSON.parse(text) as Json) : {} };
+    }
+
+    /** The mark one pupil holds for the assessment under test, or null when there is none. */
+    async function markOf(admissionNumber: string, assessmentId?: unknown) {
+      return inSchool(String(school.id), async (tx) => {
+        const student = await tx.student.findFirst({
+          where: { schoolId: String(school.id), admissionNumber },
+          select: { id: true },
+        });
+        if (!student) return null;
+        const score = await tx.assessmentScore.findFirst({
+          where: {
+            schoolId: String(school.id),
+            studentId: student.id,
+            assessmentId: String(assessmentId ?? school.marksAssessmentId),
+          },
+        });
+        return score ? Number(score.score) : null;
+      });
+    }
+
+    /**
+     * Who sat this assessment, counted the way the application counts it. Asserting
+     * against this rather than a hardcoded four keeps the test honest if an earlier step
+     * ever enrols another pupil, and still proves the import agreed with the roster.
+     */
+    async function rosterOn(date: string, classId?: unknown) {
+      const on = new Date(`${date}T00:00:00.000Z`);
+      return inSchool(String(school.id), (tx) =>
+        tx.studentEnrollment.findMany({
+          where: {
+            schoolId: String(school.id),
+            classId: String(classId ?? school.classId),
+            status: "ACTIVE",
+            isCurrent: true,
+            startsOn: { lte: on },
+            OR: [{ endsOn: null }, { endsOn: { gte: on } }],
+            student: { status: "ACTIVE" },
+          },
+          select: { student: { select: { admissionNumber: true } } },
+        }),
+      );
+    }
+
+    it("creates the assessment a marks file will fill", async () => {
+      const result = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "create-assessment",
+        classId: school.classId,
+        subjectId: school.subjectId,
+        title: "Class Test 2",
+        assessmentDate: dayKey(-1),
+        maxScore: "40.00",
+        weight: "1",
+      }));
+      expectStatus(result, 200);
+
+      const assessment = await inSchool(String(school.id), (tx) =>
+        tx.assessment.findFirst({ where: { schoolId: String(school.id), title: "Class Test 2" } }),
+      );
+      school.marksAssessmentId = assessment?.id;
+      school.marksAssessmentDate = dayKey(-1);
+      expect(assessment?.id).toBeTruthy();
+      expect(Number(assessment?.maxScore)).toBe(40);
+    });
+
+    it("downloads a marks template, and still downloads the pupil one by default", async () => {
+      const marks = await call(importTemplateRoute.GET, get("/api/school/imports/template?kind=marks"));
+      expectStatus(marks, 200);
+      const marksText = String(marks.body.text ?? "");
+      expect(marksText).toContain("Admission Number");
+      expect(marksText).toContain("Score");
+      // No sample pupil: a template that ships with one gets uploaded with it still in.
+      expect(marksText.trim().split(/\r?\n/)).toHaveLength(1);
+      expect(marksText).not.toContain("Guardian");
+
+      const pupils = await call(importTemplateRoute.GET, get("/api/school/imports/template"));
+      expectStatus(pupils, 200);
+      expect(String(pupils.body.text ?? "")).toContain("Guardian 1 Phone");
+    });
+
+    it("refuses an anonymous marks upload", async () => {
+      signInAs(null);
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "marks.csv",
+        fileText: marksFileOf("ADM-2026-001,Akosua Darko,30"),
+        assessmentId: school.marksAssessmentId,
+      });
+      expectStatus(result, 401);
+    });
+
+    it("refuses another school's administrator, whose assessment this is not", async () => {
+      signInAs(otherAdminContext());
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "marks.csv",
+        fileText: marksFileOf("ADM-2026-001,Akosua Darko,30"),
+        assessmentId: school.marksAssessmentId,
+      });
+      expectStatus(result, 404);
+      expect(String(result.body.error)).toMatch(/does not exist in this school/i);
+    });
+
+    it("previews a marks file without writing a mark or a job", async () => {
+      const jobsBefore = await call(importsRoute.GET, get("/api/school/imports?kind=marks"));
+      expectStatus(jobsBefore, 200);
+      const roster = await rosterOn(String(school.marksAssessmentDate));
+
+      const result = await uploadMarks({
+        action: "preview-marks-import",
+        fileName: "class-test-2.csv",
+        fileText: marksFileOf(
+          "ADM-2026-001,Akosua Darko,34.5",
+          "adm-2026-002,Kofi Darko,",
+          "IMP-001,Ama Import,41",
+          "IMP-002,Kofi Import,30",
+        ),
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 200);
+      expect(result.body.jobId).toBeNull();
+      const outcomes = result.body.outcomes as Json[];
+      expect(outcomes.map((outcome) => outcome.status)).toEqual(["CREATED", "SKIPPED", "FAILED", "CREATED"]);
+      // Line numbers are the spreadsheet's, so a refusal can be found in the file.
+      expect(outcomes.map((outcome) => outcome.rowNumber)).toEqual([2, 3, 4, 5]);
+      expect(String(outcomes[2]?.message)).toMatch(/above the maximum of 40.00/);
+      expect(String(outcomes[1]?.message)).toMatch(/No mark on this row/);
+      // The file names four pupils. However many sat the assessment, the ones it does not
+      // name are counted, because that count is what a teacher has to act on.
+      const unlisted = roster.length - 4;
+      expect(result.body.unlisted).toBe(unlisted);
+      expect(result.body.message).toBe(
+        `Preview: 4 rows read — 2 would be saved, 1 left as they were, 1 could not be saved.${
+          unlisted > 0 ? ` ${unlisted} pupil${unlisted === 1 ? "" : "s"} in this assessment had no row in the file.` : ""
+        }`,
+      );
+
+      // Nothing was written: the preview is the real run, rolled back.
+      expect(await markOf("ADM-2026-001")).toBe(null);
+      const jobsAfter = await call(importsRoute.GET, get("/api/school/imports?kind=marks"));
+      expect((jobsAfter.body.jobs as Json[]).length).toBe((jobsBefore.body.jobs as Json[]).length);
+    });
+
+    it("saves marks, refuses one above the maximum, and leaves a blank cell alone", async () => {
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "class-test-2.csv",
+        fileText: marksFileOf(
+          "ADM-2026-001,Akosua Darko,34.5",
+          "adm-2026-002,Kofi Darko,",
+          "IMP-001,Ama Import,41",
+          "IMP-002,Kofi Import,30",
+        ),
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 201);
+      school.marksJobId = result.body.jobId;
+      expect(result.body.created).toBe(2);
+      expect(result.body.skipped).toBe(1);
+      expect(result.body.failed).toBe(1);
+      expect(result.body.assessment).toMatchObject({ title: "Class Test 2", maxScore: "40.00", classLabel: "Basic 3 A", subjectName: "Mathematics" });
+
+      const roster = await rosterOn(String(school.marksAssessmentDate));
+      expect(result.body.assessment).toMatchObject({ rosterCount: roster.length });
+      const admitted = roster.map((row) => row.student.admissionNumber);
+      // Earlier steps in this suite enrol pupils of their own, so the four this file names
+      // are asserted to be in the roster rather than to be the whole of it.
+      for (const named of ["ADM-2026-001", "ADM-2026-002", "IMP-001", "IMP-002"]) {
+        expect(admitted, `the roster holds ${admitted.join(", ")}`).toContain(named);
+      }
+
+      // Two of the four rows saved a mark; the pupils the file did not name are counted.
+      expect(result.body.unlisted).toBe(roster.length - 4);
+      expect(result.body.stillBlank).toBe(roster.length - 2);
+
+      expect(await markOf("ADM-2026-001")).toBe(34.5);
+      expect(await markOf("IMP-002")).toBe(30);
+      // Refused and blank rows wrote nothing at all.
+      expect(await markOf("IMP-001")).toBe(null);
+      expect(await markOf("ADM-2026-002")).toBe(null);
+    });
+
+    it("leaves a mark already recorded alone and says what it changed", async () => {
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "class-test-2-corrections.csv",
+        fileText: marksFileOf(
+          // The same mark as the file wrote, in a different spelling: 34.5 is 34.50.
+          "ADM-2026-001,Akosua Darko,34.50",
+          "IMP-002,Kofi Import,31",
+        ),
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 201);
+      const outcomes = result.body.outcomes as Json[];
+      expect(outcomes.map((outcome) => outcome.status)).toEqual(["SKIPPED", "CREATED"]);
+      expect(String(outcomes[0]?.message)).toMatch(/already recorded as 34.50/);
+      expect(String(outcomes[1]?.message)).toMatch(/Changed from 30.00 to 31.00 out of 40.00/);
+      const roster = await rosterOn(String(school.marksAssessmentDate));
+      expect(result.body.unlisted).toBe(roster.length - 2);
+      expect(await markOf("IMP-002")).toBe(31);
+      expect(await markOf("ADM-2026-001")).toBe(34.5);
+    });
+
+    it("refuses a row whose name is not the pupil that admission number belongs to", async () => {
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "class-test-2-wrong-name.csv",
+        fileText: marksFileOf("ADM-2026-001,Somebody Else,20"),
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 201);
+      const outcomes = result.body.outcomes as Json[];
+      expect(outcomes.map((outcome) => outcome.status)).toEqual(["FAILED"]);
+      expect(String(outcomes[0]?.message)).toMatch(/is not ADM-2026-001 on the register \(Akosua Darko\)/);
+      // The mark that was already there is untouched, and the refused row points at nobody.
+      expect(await markOf("ADM-2026-001")).toBe(34.5);
+      expect(outcomes[0]?.studentId).toBe(null);
+    });
+
+    it("refuses a row for a pupil who was not in the class on the assessment date", async () => {
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "class-test-2-stranger.csv",
+        fileText: marksFileOf("ADM-9999,Nobody Here,20"),
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 201);
+      const outcomes = result.body.outcomes as Json[];
+      expect(outcomes.map((outcome) => outcome.status)).toEqual(["FAILED"]);
+      expect(String(outcomes[0]?.message)).toMatch(/was not in Basic 3 A on/);
+      const roster = await rosterOn(String(school.marksAssessmentDate));
+      expect(result.body.unlisted).toBe(roster.length);
+    });
+
+    it("lets the assigned teacher import marks for their own class", async () => {
+      signInAs(teacherContext());
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "class-test-2-teacher.csv",
+        fileText: marksFileOf("ADM-2026-002,Kofi Darko,28"),
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 201);
+      expect(result.body.created).toBe(1);
+      expect(await markOf("ADM-2026-002")).toBe(28);
+    });
+
+    it("refuses a teacher marks for a subject another teacher owns", async () => {
+      const subject = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-subject",
+        name: "Science",
+        code: "SCI",
+      }));
+      expectStatus(subject, 200);
+      const science = await inSchool(String(school.id), (tx) =>
+        tx.subject.findFirst({ where: { schoolId: String(school.id), name: "Science" } }),
+      );
+      expect(science?.id).toBeTruthy();
+
+      // Somebody has to own Science before an assessment can exist for it, and the point
+      // of this test is that the gate is per teacher rather than per school: a second
+      // teacher owns it, so the first one may not pour marks into it.
+      const second = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-teacher",
+        fullName: "Ama Second",
+        email: "ama.second@example.com",
+        phone: "0244000999",
+        staffNumber: "STF-02",
+        jobTitle: "Science Teacher",
+        initialPassword: TEACHER_PASSWORD,
+      }));
+      expectStatus(second, 200);
+      const secondProfile = await inSchool(String(school.id), (tx) =>
+        tx.teacherProfile.findFirst({ where: { schoolId: String(school.id), staffNumber: "STF-02" } }),
+      );
+      expect(secondProfile?.id).toBeTruthy();
+      const assigned = await call(setupRoute.POST, post("/api/school/setup", {
+        action: "assign-teacher",
+        classId: school.classId,
+        subjectId: science?.id,
+        teacherProfileId: secondProfile?.id,
+        academicYearId: school.yearId,
+      }));
+      expectStatus(assigned, 200);
+
+      const created = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "create-assessment",
+        classId: school.classId,
+        subjectId: science?.id,
+        title: "Science Test 1",
+        assessmentDate: dayKey(-1),
+        maxScore: "50.00",
+      }));
+      expectStatus(created, 200);
+      const scienceAssessment = await inSchool(String(school.id), (tx) =>
+        tx.assessment.findFirst({ where: { schoolId: String(school.id), title: "Science Test 1" } }),
+      );
+
+      signInAs(teacherContext());
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "science.csv",
+        fileText: marksFileOf("ADM-2026-001,Akosua Darko,30"),
+        assessmentId: scienceAssessment?.id,
+      });
+
+      expectStatus(result, 403);
+      expect(String(result.body.error)).toMatch(/not assigned to Science/i);
+      expect(await markOf("ADM-2026-001", scienceAssessment?.id)).toBe(null);
+    });
+
+    it("keeps a pupil file off a teacher's history, and its rows out of reach", async () => {
+      signInAs(teacherContext());
+
+      const history = await call(importsRoute.GET, get("/api/school/imports"));
+      expectStatus(history, 200);
+      const jobs = history.body.jobs as Json[];
+      // The teacher's own marks files are there; the pupil register is not.
+      expect(jobs.length).toBeGreaterThan(0);
+      expect(jobs.every((job) => job.kind === "MARKS")).toBe(true);
+      expect(jobs.every((job) => typeof job.assessmentLabel === "string")).toBe(true);
+
+      const asked = await call(importsRoute.GET, get("/api/school/imports?kind=students"));
+      expectStatus(asked, 200);
+      expect(asked.body.jobs as Json[]).toHaveLength(0);
+
+      // The same answer as a job that does not exist, so the route confirms nothing.
+      const pupilJob = await callMarksJobRoute(String(school.importJobId));
+      expectStatus(pupilJob, 404);
+    });
+
+    it("records which assessment a marks file went into, and reads it back row by row", async () => {
+      const history = await call(importsRoute.GET, get("/api/school/imports?kind=marks"));
+      expectStatus(history, 200);
+      const jobs = history.body.jobs as Json[];
+      // Newest first, and a file refused before it reached a single pupil is still listed:
+      // the headteacher has to be able to see that it was turned away and why.
+      expect(jobs[0]).toMatchObject({
+        kind: "MARKS",
+        status: "FAILED",
+        fileName: "science.csv",
+        assessmentLabel: "Science Test 1 — Basic 3 A Science",
+      });
+
+      const saved = jobs.find((job) => job.fileName === "class-test-2-teacher.csv");
+      expect(saved, JSON.stringify(jobs.map((job) => job.fileName))).toMatchObject({
+        kind: "MARKS",
+        status: "COMPLETED",
+        assessmentLabel: "Class Test 2 — Basic 3 A Mathematics",
+      });
+
+      const detail = await callMarksJobRoute(String(school.marksJobId));
+      expectStatus(detail, 200);
+      const job = detail.body.job as Json;
+      expect(job).toMatchObject({
+        kind: "MARKS",
+        rowCount: 4,
+        createdCount: 2,
+        skippedCount: 1,
+        failedCount: 1,
+        assessmentLabel: "Class Test 2 — Basic 3 A Mathematics",
+      });
+      const rows = job.rows as Json[];
+      expect(rows.map((row) => row.rowNumber)).toEqual([2, 3, 4, 5]);
+      expect(rows.map((row) => row.status)).toEqual(["CREATED", "SKIPPED", "FAILED", "CREATED"]);
+      // A row that was saved names the pupil it was saved for; a row that was refused does not.
+      expect(rows[0]?.label).toBe("Akosua Darko");
+      expect(rows[2]?.label).toBe(null);
+    });
+
+    it("refuses a file with no Score column, and records the refusal against the assessment", async () => {
+      const before = await call(importsRoute.GET, get("/api/school/imports?kind=marks"));
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "grades-not-marks.csv",
+        fileText: "Admission Number,Student Name,Grade\nADM-2026-001,Akosua Darko,A1\n",
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 400);
+      expect(String(result.body.error)).toMatch(/no Score column/);
+      expect(await markOf("ADM-2026-001")).toBe(34.5);
+
+      const after = await call(importsRoute.GET, get("/api/school/imports?kind=marks"));
+      expectStatus(after, 200);
+      const jobs = after.body.jobs as Json[];
+      expect(jobs.length).toBe((before.body.jobs as Json[]).length + 1);
+      // A refused marks file still says which assessment it was aimed at, which is the
+      // only reason the column exists.
+      expect(jobs[0]).toMatchObject({
+        kind: "MARKS",
+        status: "FAILED",
+        fileName: "grades-not-marks.csv",
+        rowCount: 0,
+        assessmentLabel: "Class Test 2 — Basic 3 A Mathematics",
+      });
+      expect(String(jobs[0]?.error)).toMatch(/no Score column/);
+    });
+
+    it("freezes the term results, and a marks file obeys the freeze", async () => {
+      const finalized = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "finalize-results",
+        classId: school.classId,
+        subjectId: school.subjectId,
+      }));
+      expectStatus(finalized, 200);
+
+      const roster = await rosterOn(String(school.marksAssessmentDate));
+      const snapshot = await inSchool(String(school.id), async (tx) => ({
+        finalization: await tx.termResultFinalization.findFirst({
+          where: { schoolId: String(school.id), classId: String(school.classId), subjectId: String(school.subjectId) },
+        }),
+        entries: await tx.termResultFinalizationEntry.findMany({
+          where: { schoolId: String(school.id) },
+          orderBy: { admissionNumber: "asc" },
+        }),
+      }));
+      expect(snapshot.finalization?.status).toBe("FINALIZED");
+      expect(snapshot.finalization?.termId).toBe(school.termId);
+      // One frozen row per pupil who sat any assessment in this course. This insert used
+      // to name `createdAt` in its column list while its value tuple stopped at `status`,
+      // and PostgreSQL refused the statement (42601) — so finalizing results had never
+      // worked, and nothing in the suite called it until a marks import needed it locked.
+      expect(snapshot.entries.length).toBeGreaterThanOrEqual(roster.length);
+      expect(snapshot.entries.every((entry) => entry.finalizationId === snapshot.finalization?.id)).toBe(true);
+      expect(snapshot.entries.every((entry) => entry.createdAt instanceof Date)).toBe(true);
+      const akosua = snapshot.entries.find((entry) => entry.admissionNumber === "ADM-2026-001");
+      // Class Test 1 and Class Test 2, both marked: a complete frozen result.
+      expect(akosua?.assessmentCount).toBe(2);
+      expect(akosua?.completedCount).toBe(2);
+      expect(akosua?.missingCount).toBe(0);
+      expect(akosua?.status).toBe("COMPLETE");
+
+      const refused = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "class-test-2-too-late.csv",
+        fileText: marksFileOf("ADM-2026-001,Akosua Darko,35"),
+        assessmentId: school.marksAssessmentId,
+      });
+      expectStatus(refused, 409);
+      expect(String(refused.body.error)).toMatch(/finalized/i);
+      expect(String(refused.body.error)).toMatch(/reopen/i);
+      expect(await markOf("ADM-2026-001")).toBe(34.5);
+
+      // The single-entry door is held by the same lock, which is the only reason a
+      // spreadsheet cannot be used to get round a frozen result.
+      const typed = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "save-scores",
+        assessmentId: school.marksAssessmentId,
+        scores: [{ studentId: school.studentId, score: "36.00" }],
+      }));
+      expectStatus(typed, 409);
+    });
+
+    it("reopens the results so a marks file can correct them", async () => {
+      const reopened = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "reopen-results",
+        classId: school.classId,
+        subjectId: school.subjectId,
+      }));
+      expectStatus(reopened, 200);
+
+      const result = await uploadMarks({
+        action: "run-marks-import",
+        fileName: "class-test-2-after-reopen.csv",
+        fileText: marksFileOf("ADM-2026-001,Akosua Darko,36"),
+        assessmentId: school.marksAssessmentId,
+      });
+
+      expectStatus(result, 201);
+      expect(String((result.body.outcomes as Json[])[0]?.message)).toMatch(/Changed from 34.50 to 36.00/);
+      expect(await markOf("ADM-2026-001")).toBe(36);
     });
   });
 });

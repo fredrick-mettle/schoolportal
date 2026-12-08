@@ -71,6 +71,10 @@ const FIXTURES = {
   otherClassId: "5eed0000-0000-4000-8000-000000000016",
   academicYearId: "5eed0000-0000-4000-8000-000000000003",
   pupils: ["5eed0000-0000-4000-8000-000000000065", "5eed0000-0000-4000-8000-000000000066"],
+  // Mathematics, `SUBJECTS[1]` in the seed. It is the one subject assigned to Basic 4 A
+  // (`ASSIGNMENTS[2]`), so a mark book can be poured into the same class the pupil
+  // import uses without inventing a course nobody teaches.
+  marksSubjectId: "5eed0000-0000-4000-8000-000000000020",
 };
 
 const outcomes = [];
@@ -512,6 +516,264 @@ async function main() {
       "the import screen shows the history it just wrote",
       /Recent imports/.test((await get(head.cookies, "/dashboard/students/import")).text),
     );
+  }
+
+  // ── Importing a mark book ──────────────────────────────────────────────────
+  const resultsPage = await get(head.cookies, "/dashboard/results");
+  check(
+    "the assessment marks screen renders",
+    resultsPage.status === 200 && !turnedAway(resultsPage, "/unauthorized"),
+    `status ${resultsPage.status}`,
+  );
+  check(
+    "the marks screen links to the mark book import screen",
+    /href="\/dashboard\/results\/import"/.test(resultsPage.text) && /Import a mark book/.test(resultsPage.text),
+  );
+
+  const marksPage = await get(head.cookies, "/dashboard/results/import");
+  check(
+    "the mark book import screen renders",
+    marksPage.status === 200 && !turnedAway(marksPage, "/unauthorized"),
+    `status ${marksPage.status}`,
+  );
+  check(
+    "the screen makes a teacher choose the assessment before it takes a file",
+    /Choose the assessment, then a file/.test(marksPage.text) && /Check the file first/.test(marksPage.text),
+  );
+  check(
+    "the screen offers the marks template rather than the pupil one",
+    /Download the template/.test(marksPage.text) && /kind=marks/.test(marksPage.text),
+  );
+
+  const marksTemplate = await get(head.cookies, "/api/school/imports/template?kind=marks");
+  check(
+    "the mark book template downloads as a CSV of column names",
+    marksTemplate.status === 200 &&
+      /text\/csv/.test(marksTemplate.headers.get("content-type") ?? "") &&
+      /Admission Number/.test(marksTemplate.text) &&
+      /Score/.test(marksTemplate.text),
+    `${marksTemplate.text.length} bytes`,
+  );
+  check(
+    "the mark book template carries no pupil who would be imported by accident",
+    marksTemplate.text.trim().split(/\r?\n/).length === 1,
+    `${marksTemplate.text.trim().split(/\r?\n/).length} line(s)`,
+  );
+  check(
+    "the mark book template asks for marks, not guardians",
+    !/Guardian/.test(marksTemplate.text),
+    marksTemplate.text.trim().slice(0, 80),
+  );
+  const oddTemplate = await get(head.cookies, "/api/school/imports/template?kind=report-cards");
+  check(
+    "a kind that does not exist falls back to the pupil template",
+    oddTemplate.status === 200 && /Guardian 1 Phone/.test(oddTemplate.text),
+    `status ${oddTemplate.status}`,
+  );
+
+  if (teacher.session.user?.id) {
+    check(
+      "a teacher reaches the mark book import screen, unlike the pupil one",
+      !turnedAway(await get(teacher.cookies, "/dashboard/results/import"), "/unauthorized"),
+    );
+    const pupilKind = await get(teacher.cookies, "/api/school/imports?kind=students");
+    const pupilJobs = JSON.parse(pupilKind.text).jobs ?? [];
+    check(
+      "asking a teacher for pupil files answers with none rather than with marks files",
+      pupilKind.status === 200 && pupilJobs.length === 0,
+      `${pupilJobs.length} job(s)`,
+    );
+  } else {
+    skip("the teacher gate on the mark book import screen", `${accounts.teacher} could not sign in`);
+  }
+
+  if (READ_ONLY) {
+    skip("importing a mark book", "--read-only was passed");
+  } else {
+    // The assessment has to fall inside the active term, and the term is demo data with
+    // fixed dates, so the window is read off the screen rather than assumed from today.
+    const window = resultsPage.text.match(/id="assessment-date"[^>]*min="([^"]*)"[^>]*max="([^"]*)"/);
+    const marksDate = window ? (today >= window[1] && today <= window[2] ? today : window[2]) : today;
+    const marksStamp = Date.now().toString().slice(-6);
+    const title = `Smoke Mark Book ${marksStamp}`;
+    const course = `${FIXTURES.otherClassId}:${FIXTURES.marksSubjectId}`;
+
+    const assessment = await send(head.cookies, "POST", "/api/school/results", {
+      action: "create-assessment",
+      classId: FIXTURES.otherClassId,
+      subjectId: FIXTURES.marksSubjectId,
+      title,
+      assessmentDate: marksDate,
+      maxScore: "50.00",
+      weight: "1",
+    });
+    check(
+      "an assessment can be created for a mark book to fill",
+      assessment.status === 200,
+      String(assessment.body.message ?? assessment.text).slice(0, 140),
+    );
+
+    // React's server rendering separates a dynamic value from the text after it with an
+    // HTML comment, so anything read off a rendered page is read through a copy without
+    // them: `0<!-- --> marks already saved` is what the screen really sends.
+    const plain = (html) => html.replaceAll("<!-- -->", "");
+    const coursePage = await get(head.cookies, `/dashboard/results?course=${course}`);
+    // React's server rendering puts an HTML comment between a dynamic text node and the
+    // text after it, so the option reads `>Title<!-- --> · <!-- -->date…`. Match the title
+    // and stop there rather than guessing where the separators land.
+    const assessmentId = (plain(coursePage.text).match(new RegExp(`<option value="([0-9a-f-]{36})">${title}`)) ?? [])[1] ?? "";
+    check("the new assessment is listed on the marks screen", Boolean(assessmentId), assessmentId || "not found");
+
+    // The honest round trip: download the mark book the screen exports, fill in the Score
+    // column offline, and upload the same file. No name is invented, because every row
+    // comes from the export — including the one left blank and the one marked too high.
+    const exported = await get(head.cookies, `/api/school/results/export?assessmentId=${assessmentId}`);
+    const exportLines = exported.text.trim().split(/\r?\n/);
+    check(
+      "the mark book downloads with the columns the importer reads back",
+      exported.status === 200 && /"Admission number"/.test(exportLines[0] ?? "") && /"Score"$/.test(exportLines[0] ?? ""),
+      (exportLines[0] ?? "").slice(-90),
+    );
+    const markRows = exportLines.slice(1).filter((line) => line.trim() !== "");
+    // Every exported field is quoted, so an empty Score arrives as `""` and a filled one
+    // replaces it rather than being appended to it.
+    const withScore = (row, score) => `${row.replace(/""$/, "")}${score}`;
+    if (markRows.length < 4) {
+      skip("importing a mark book", `the export holds ${markRows.length} pupil row(s); four are needed`);
+    } else {
+      const markBook = [
+        exportLines[0],
+        withScore(markRows[0], "30"),
+        withScore(markRows[1], "45"),
+        // Above the maximum of 50 for this assessment.
+        withScore(markRows[2], "60"),
+        // No mark at all: left alone rather than read as a zero.
+        markRows[3],
+        // The same pupil twice in one file.
+        withScore(markRows[0], "31"),
+      ].join("\n");
+
+      const previewed = await send(head.cookies, "POST", "/api/school/imports", {
+        action: "preview-marks-import",
+        fileName: `mark-book-${marksStamp}.csv`,
+        fileText: markBook,
+        assessmentId,
+      });
+      check(
+        "a mark book can be checked before anything is written",
+        previewed.status === 200 && previewed.body.mode === "dry-run" && previewed.body.jobId === null,
+        String(previewed.body.message ?? JSON.stringify(previewed.body)).slice(0, 160),
+      );
+      check(
+        "the preview counts what would be saved, left alone and refused",
+        previewed.body.created === 2 && previewed.body.skipped === 1 && previewed.body.failed === 2,
+        `created ${previewed.body.created}, skipped ${previewed.body.skipped}, failed ${previewed.body.failed}`,
+      );
+      check(
+        "the preview names the line a repeated pupil came from",
+        /already on line 2/.test(String(previewed.body.outcomes?.[4]?.message ?? "")),
+        String(previewed.body.outcomes?.[4]?.message ?? "").slice(0, 120),
+      );
+      check(
+        "the preview says a mark above the maximum was refused, and against what",
+        /above the maximum of 50/.test(String(previewed.body.outcomes?.[2]?.message ?? "")),
+        String(previewed.body.outcomes?.[2]?.message ?? "").slice(0, 120),
+      );
+      check(
+        "the preview reports the columns the export carries and the importer ignores",
+        (previewed.body.ignoredColumns ?? []).includes("Term") && (previewed.body.ignoredColumns ?? []).includes("Maximum score"),
+        String(previewed.body.ignoredColumns ?? "").slice(0, 140),
+      );
+      check(
+        "the preview counts the pupils the file did not mention",
+        previewed.body.unlisted === markRows.length - 4,
+        `${previewed.body.unlisted} of ${markRows.length}`,
+      );
+      check(
+        "the preview wrote no mark",
+        /0 marks already saved/.test(plain((await get(head.cookies, `/dashboard/results?course=${course}&assessmentId=${assessmentId}`)).text)),
+      );
+
+      const imported = await send(head.cookies, "POST", "/api/school/imports", {
+        action: "run-marks-import",
+        fileName: `mark-book-${marksStamp}.csv`,
+        fileText: markBook,
+        assessmentId,
+      });
+      check(
+        "the same mark book can then be imported",
+        imported.status === 201 && imported.body.created === 2 && imported.body.failed === 2 && imported.body.skipped === 1,
+        String(imported.body.message ?? JSON.stringify(imported.body)).slice(0, 160),
+      );
+      check(
+        "the marks it saved are on the assessment",
+        /2 marks already saved/.test(plain((await get(head.cookies, `/dashboard/results?course=${course}&assessmentId=${assessmentId}`)).text)),
+      );
+
+      const marksHistory = await get(head.cookies, "/api/school/imports?kind=marks");
+      const newestMarks = (JSON.parse(marksHistory.text).jobs ?? [])[0] ?? {};
+      check(
+        "the mark book is listed in the school's marks history",
+        marksHistory.status === 200 && newestMarks.kind === "MARKS" && newestMarks.status === "COMPLETED" &&
+          newestMarks.rowCount === 5 && newestMarks.createdCount === 2 && newestMarks.failedCount === 2,
+        JSON.stringify(newestMarks).slice(0, 200),
+      );
+      check(
+        "the history says which assessment the file went into",
+        String(newestMarks.assessmentLabel ?? "").includes(title),
+        String(newestMarks.assessmentLabel ?? ""),
+      );
+
+      const marksDetail = await get(head.cookies, `/api/school/imports/${newestMarks.id ?? ""}`);
+      const marksRows = (JSON.parse(marksDetail.text).job ?? {}).rows ?? [];
+      check(
+        "a past mark book can be read back row by row, refusals included",
+        marksDetail.status === 200 && marksRows.length === 5 &&
+          marksRows.map((row) => row.status).join(",") === "CREATED,CREATED,FAILED,SKIPPED,FAILED",
+        `${marksRows.length} rows: ${marksRows.map((row) => row.status).join(",")}`,
+      );
+
+      const again = await send(head.cookies, "POST", "/api/school/imports", {
+        action: "run-marks-import",
+        fileName: `mark-book-${marksStamp}-again.csv`,
+        fileText: markBook,
+        assessmentId,
+      });
+      check(
+        "uploading the same mark book twice saves no mark twice",
+        again.status === 201 && again.body.created === 0 && again.body.skipped === 3 && again.body.failed === 2,
+        String(again.body.message ?? JSON.stringify(again.body)).slice(0, 160),
+      );
+
+      const noScore = await send(head.cookies, "POST", "/api/school/imports", {
+        action: "run-marks-import",
+        fileName: `grades-${marksStamp}.csv`,
+        fileText: `Admission Number,Student Name,Grade\n${markRows[0].split(",").slice(-3, -1).join(",")},A1\n`,
+        assessmentId,
+      });
+      check(
+        "a file of grades rather than marks is refused with a reason",
+        noScore.status === 400 && /no Score column/.test(noScore.text),
+        noScore.text.slice(0, 140),
+      );
+      const afterRefusal = await get(head.cookies, "/api/school/imports?kind=marks");
+      const refusedMarks = (JSON.parse(afterRefusal.text).jobs ?? [])[0] ?? {};
+      check(
+        "a refused mark book is still on record",
+        refusedMarks.status === "FAILED" && refusedMarks.fileName === `grades-${marksStamp}.csv` && /no Score column/.test(String(refusedMarks.error ?? "")),
+        JSON.stringify(refusedMarks).slice(0, 200),
+      );
+
+      const marksLog = await get(head.cookies, "/api/school/activity/export");
+      check(
+        "importing marks reached the audit log",
+        /Marks file imported/.test(marksLog.text) && /Marks import file rejected/.test(marksLog.text),
+      );
+      check(
+        "the mark book import screen shows the history it just wrote",
+        /Recent marks files/.test((await get(head.cookies, "/dashboard/results/import?kind=marks")).text),
+      );
+    }
   }
 
   // ── Platform administrator ─────────────────────────────────────────────────

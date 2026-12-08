@@ -11,6 +11,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Download,
+  FileSpreadsheet,
   FileText,
   GraduationCap,
   LoaderCircle,
@@ -235,7 +236,10 @@ export function ResultsManager({ data }: { data: ResultsWorkspaceData }) {
     <div className="space-y-5">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div><p className="eyebrow">Academic workspace</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Assessment marks</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Create class and subject assessments, record exact marks, preview weighted term results, finalize a frozen snapshot, and add comments, sign-off, and publication for the active term.</p></div>
-        <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Leadership and assigned teachers</div>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Link href="/dashboard/results/import" className={buttonClassName("secondary", "min-h-10 text-xs")}><FileSpreadsheet size={15} /> Import a mark book</Link>
+          <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><ShieldCheck size={15} className="text-blue-600" /> Leadership and assigned teachers</div>
+        </div>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-3">
