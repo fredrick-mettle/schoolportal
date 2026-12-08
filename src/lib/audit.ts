@@ -65,6 +65,16 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   SUBJECT_ARCHIVED: { label: "Subject archived", group: "setup" },
   TEACHER_CREATED: { label: "Teacher account created", group: "setup" },
   TEACHER_ASSIGNMENT_CREATED: { label: "Teacher assigned to a class subject", group: "setup" },
+  // The staff lifecycle setup cannot do: pausing somebody who left, correcting their
+  // details, moving a course between teachers, and issuing a new initial password.
+  // Recorded in the setup group because that is where a headteacher looks for who
+  // changed the shape of the school, and a paused account is exactly that.
+  STAFF_MEMBERSHIP_PAUSED: { label: "Staff account paused", group: "setup" },
+  STAFF_MEMBERSHIP_REACTIVATED: { label: "Staff account reactivated", group: "setup" },
+  STAFF_PROFILE_UPDATED: { label: "Staff details updated", group: "setup" },
+  TEACHER_ASSIGNMENT_REMOVED: { label: "Teacher assignment removed", group: "setup" },
+  TEACHER_ASSIGNMENT_REASSIGNED: { label: "Course reassigned to another teacher", group: "setup" },
+  STAFF_PASSWORD_RESET: { label: "Staff password reset by leadership", group: "setup" },
 
   // Pupils, guardians and consent
   STUDENT_CREATED: { label: "Pupil record created", group: "students" },
@@ -187,6 +197,12 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   skippedCount: "Rows skipped",
   failedCount: "Rows refused",
   reason: "Reason",
+  staffName: "Staff member",
+  previousStatus: "Previous status",
+  courseLabel: "Class and subject",
+  previousTeacher: "Previously taught by",
+  courseCount: "Courses taught",
+  remainingLeaders: "Leadership accounts still active",
 };
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);

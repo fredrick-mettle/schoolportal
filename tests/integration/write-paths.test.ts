@@ -117,6 +117,7 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
   let importsRoute: typeof import("@/app/api/school/imports/route");
   let importTemplateRoute: typeof import("@/app/api/school/imports/template/route");
   let importJobRoute: typeof import("@/app/api/school/imports/[jobId]/route");
+  let staffRoute: typeof import("@/app/api/school/staff/route");
 
   /** Ids discovered as the workspace is built, shared by the steps below in order. */
   const school: Json = {};
@@ -168,6 +169,7 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
     importsRoute = await import("@/app/api/school/imports/route");
     importTemplateRoute = await import("@/app/api/school/imports/template/route");
     importJobRoute = await import("@/app/api/school/imports/[jobId]/route");
+    staffRoute = await import("@/app/api/school/staff/route");
   }, 240_000);
 
   /**
@@ -188,7 +190,7 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
     // Filename order is what `migrate deploy` uses, so a migration named out of
     // sequence would apply in the wrong order here too.
     expect(database.migrations).toEqual([...database.migrations].sort());
-    expect(database.migrations[database.migrations.length - 1]).toContain("phase17");
+    expect(database.migrations[database.migrations.length - 1]).toContain("phase18");
   });
 
   it("records that row-level security cannot fire in this harness", async () => {
@@ -2098,6 +2100,601 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
       expectStatus(result, 201);
       expect(String((result.body.outcomes as Json[])[0]?.message)).toMatch(/Changed from 34.50 to 36.00/);
       expect(await markOf("ADM-2026-001")).toBe(36);
+    });
+  });
+
+  describe("staff and classes", () => {
+    /**
+     * Ids this block acts on, read from the database rather than remembered: the marks
+     * block hired a second teacher to own Science and kept her id to itself, and a
+     * fixture captured in one block and reused in another goes stale the moment somebody
+     * reorders the suite.
+     */
+    async function staffIds() {
+      return inSchool(String(school.id), async (tx) => {
+        const ama = await tx.teacherProfile.findFirst({
+          where: { schoolId: String(school.id), staffNumber: "STF-02" },
+          select: { id: true, membershipId: true },
+        });
+        const science = await tx.subject.findFirst({ where: { schoolId: String(school.id), name: "Science" }, select: { id: true } });
+        // Looked up by subject, not by who holds it: this block moves it between teachers
+        // and then removes it, and a filter on the owner would find nothing half-way
+        // through and report that as a missing fixture.
+        const assignment = science
+          ? await tx.classSubjectAssignment.findFirst({ where: { schoolId: String(school.id), subjectId: science.id }, select: { id: true } })
+          : null;
+        const memberships = await tx.schoolMembership.findMany({
+          where: { schoolId: String(school.id) },
+          select: { id: true, roles: { select: { role: true } } },
+        });
+        const guardian = memberships.find((member) => member.roles.length > 0 && member.roles.every((role) => role.role === "PARENT"));
+        return {
+          amaProfileId: ama?.id ?? null,
+          amaMembershipId: ama?.membershipId ?? null,
+          amaUserId: ama ? (await tx.schoolMembership.findUniqueOrThrow({ where: { id: ama.membershipId }, select: { userId: true } })).userId : null,
+          scienceSubjectId: science?.id ?? null,
+          scienceAssignmentId: assignment?.id ?? null,
+          guardianMembershipId: guardian?.id ?? null,
+        };
+      });
+    }
+
+    async function membershipOf(membershipId: unknown) {
+      return inSchool(String(school.id), (tx) =>
+        tx.schoolMembership.findFirst({
+          where: { schoolId: String(school.id), id: String(membershipId) },
+          include: {
+            roles: { select: { role: true } },
+            user: { select: { id: true, fullName: true, passwordHash: true, mustChangePassword: true, status: true } },
+          },
+        }),
+      );
+    }
+
+    /**
+     * Runs `body` with a second leadership account in the school, then takes the grant
+     * away again.
+     *
+     * No API promotes anybody to headteacher — that is the platform operator's job — so
+     * the grant is written directly. The guards being tested exist to protect a state the
+     * workspace can reach, and this is how a test reaches it.
+     */
+    async function withSecondLeader(body: (second: { profileId: string; membershipId: string; userId: string }) => Promise<void>) {
+      const ids = await staffIds();
+      expect(ids.amaMembershipId, "the marks block hires a second teacher to own Science").toBeTruthy();
+      const second = { profileId: String(ids.amaProfileId), membershipId: String(ids.amaMembershipId), userId: String(ids.amaUserId) };
+      const granted = await inSchool(String(school.id), (tx) =>
+        tx.schoolMembershipRole.create({
+          data: { schoolId: String(school.id), membershipId: second.membershipId, role: "HEADTEACHER" },
+        }),
+      );
+      try {
+        await body(second);
+      } finally {
+        await inSchool(String(school.id), (tx) =>
+          tx.schoolMembershipRole.deleteMany({ where: { schoolId: String(school.id), id: granted.id } }),
+        );
+        signInAs(adminContext());
+      }
+    }
+
+    it("lists the staff a school employs, and withholds contact details from a teacher", async () => {
+      const asLeader = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(asLeader, 200);
+      expect(asLeader.body.canManage).toBe(true);
+      expect(asLeader.body.showsContactDetails).toBe(true);
+
+      const names = (asLeader.body.staff as Json[]).map((member) => String(member.fullName)).sort();
+      expect(names).toContain("Ama Boateng");
+      expect(names).toContain("Kwame Mensah");
+      expect(names).toContain("Ama Second");
+      expect((asLeader.body.counts as Json).staff).toBeGreaterThanOrEqual(3);
+
+      // The person who registered the school is a member of staff too, and is marked as
+      // the caller so the screen can refuse to offer them a pause button for themselves.
+      const self = (asLeader.body.staff as Json[]).find((member) => member.isSelf === true);
+      expect(String(self?.fullName)).toBe("Ama Boateng");
+      expect(self?.canPause).toBe(false);
+      expect(self?.canResetPassword).toBe(false);
+      expect(String(self?.blockedReason)).toMatch(/your own account/i);
+
+      const kwame = (asLeader.body.staff as Json[]).find((member) => member.fullName === "Kwame Mensah");
+      expect(kwame?.email).toBe("kwame.teacher@example.com");
+      expect(kwame?.phone).toBe("+233244000222");
+      expect(kwame?.canSignIn).toBe(true);
+      expect(kwame?.canPause).toBe(true);
+      expect((kwame?.courses as Json[]).length).toBeGreaterThan(0);
+      expect((kwame?.courses as Json[])[0]).toMatchObject({ className: "Basic 3 A", subjectName: "Mathematics" });
+
+      signInAs(teacherContext());
+      const asTeacher = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(asTeacher, 200);
+      expect(asTeacher.body.canManage).toBe(false);
+      // Omitted by the API rather than hidden by the component: a teacher's browser never
+      // holds a colleague's email address or phone number to read back out of it.
+      expect((asTeacher.body.staff as Json[]).every((member) => member.email === null && member.phone === null)).toBe(true);
+      expect((asTeacher.body.staff as Json[]).every((member) => member.canPause === false && member.canResetPassword === false)).toBe(true);
+      // Who teaches what is not a secret, so the directory itself is still whole.
+      expect((asTeacher.body.staff as Json[]).map((member) => String(member.fullName))).toContain("Ama Second");
+    });
+
+    it("refuses to change your own account from the directory", async () => {
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: school.membershipId,
+        status: "SUSPENDED",
+        reason: "Stepping down at the end of term.",
+      }));
+
+      expectStatus(result, 400);
+      expect(String(result.body.error)).toMatch(/your own account/i);
+      expect((await membershipOf(school.membershipId))?.status).toBe("ACTIVE");
+    });
+
+    it("refuses to pause a parent or guardian from the staff directory", async () => {
+      const ids = await staffIds();
+      expect(ids.guardianMembershipId, "the pupil records invited guardians as members").toBeTruthy();
+
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: ids.guardianMembershipId,
+        status: "SUSPENDED",
+        reason: "No longer wanted on the directory.",
+      }));
+
+      expectStatus(result, 400);
+      expect(String(result.body.error)).toMatch(/parent or guardian/i);
+      expect((await membershipOf(ids.guardianMembershipId))?.status).not.toBe("SUSPENDED");
+
+      // And they are not listed as staff either, which is the same decision made twice:
+      // a guardian is reached from the pupil's record, never from here.
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(directory, 200);
+      expect((directory.body.staff as Json[]).map((member) => member.membershipId)).not.toContain(ids.guardianMembershipId);
+    });
+
+    it("pauses a teacher who left, keeps what they wrote, and names the courses now uncovered", async () => {
+      const before = await membershipOf(school.teacherMembershipId);
+      expect(before?.statusChangedAt ?? null).toBe(null);
+      const writtenByThem = await inSchool(String(school.id), (tx) =>
+        tx.schoolAuditLog.count({ where: { schoolId: String(school.id), actorUserId: String(school.teacherUserId) } }),
+      );
+      expect(writtenByThem, "the teacher saved a register earlier in this suite").toBeGreaterThan(0);
+
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: school.teacherMembershipId,
+        status: "SUSPENDED",
+        reason: "Left the school at the end of the Michaelmas term.",
+      }));
+      expectStatus(result, 200);
+      expect(String(result.body.message)).toMatch(/can no longer sign in/i);
+      expect(String(result.body.message)).toMatch(/records and history are kept/i);
+
+      const after = await membershipOf(school.teacherMembershipId);
+      expect(after?.status).toBe("SUSPENDED");
+      expect(after?.statusReason).toBe("Left the school at the end of the Michaelmas term.");
+      expect(after?.statusChangedAt).toBeInstanceOf(Date);
+
+      // Everything they wrote is kept, and still names them.
+      expect(await inSchool(String(school.id), (tx) =>
+        tx.schoolAuditLog.count({ where: { schoolId: String(school.id), actorUserId: String(school.teacherUserId) } }),
+      )).toBe(writtenByThem);
+
+      // And the screen says what the pause cost: their courses still look covered and are
+      // not, which is the gap a headteacher has to see before the end of term.
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(directory, 200);
+      expect((directory.body.orphanedCourses as Json[]).map((course) => String(course.teacherName))).toContain("Kwame Mensah");
+      expect((directory.body.counts as Json).orphanedCourses).toBeGreaterThanOrEqual(1);
+      const paused = (directory.body.staff as Json[]).find((member) => member.fullName === "Kwame Mensah");
+      expect(paused?.canSignIn).toBe(false);
+      expect(String(paused?.statusChangedOn)).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(String(paused?.statusReason)).toMatch(/Michaelmas/);
+      expect((directory.body.counts as Json).paused).toBeGreaterThanOrEqual(1);
+    });
+
+    it("refuses to pause an account that is already paused", async () => {
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: school.teacherMembershipId,
+        status: "SUSPENDED",
+        reason: "Left the school, said twice.",
+      }));
+
+      expectStatus(result, 409);
+      expect(String(result.body.error)).toMatch(/already paused/i);
+    });
+
+    it("refuses to pause an account without a reason long enough to read back", async () => {
+      const ids = await staffIds();
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: ids.amaMembershipId,
+        status: "SUSPENDED",
+        reason: "no",
+      }));
+
+      expectStatus(result, 400);
+      expect(String(result.body.error)).toMatch(/at least 3 characters/i);
+      expect((await membershipOf(ids.amaMembershipId))?.status).toBe("ACTIVE");
+      expect((await membershipOf(ids.amaMembershipId))?.statusReason ?? null).toBe(null);
+    });
+
+    it("brings a paused teacher back and keeps the reason on record", async () => {
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: school.teacherMembershipId,
+        status: "ACTIVE",
+      }));
+      expectStatus(result, 200);
+      expect(String(result.body.message)).toMatch(/can sign in to this school again/i);
+
+      const after = await membershipOf(school.teacherMembershipId);
+      expect(after?.status).toBe("ACTIVE");
+      // Reactivating is not an erasure. The record still says the account was paused,
+      // when, and why, which is the answer to "why was Mrs Mensah off the system".
+      expect(after?.statusReason).toBe("Left the school at the end of the Michaelmas term.");
+      expect(after?.statusChangedAt).toBeInstanceOf(Date);
+
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      expect((directory.body.orphanedCourses as Json[]).map((course) => String(course.teacherName))).not.toContain("Kwame Mensah");
+      const back = (directory.body.staff as Json[]).find((member) => member.fullName === "Kwame Mensah");
+      expect(back?.canSignIn).toBe(true);
+    });
+
+    it("resets a teacher's password, forces a change, and revokes a recovery link already issued", async () => {
+      const before = await membershipOf(school.teacherMembershipId);
+      expect(before?.user.passwordHash).toBeTruthy();
+      // A link this teacher asked for an hour ago and has not used. Written directly
+      // because the recovery route needs a delivery seam this suite does not exercise,
+      // and the point here is what a reset does to a link that is already out there.
+      const token = await inSchool(String(school.id), (tx) =>
+        tx.passwordResetToken.create({
+          data: {
+            userId: String(school.teacherUserId),
+            tokenHash: `${randomUUID().replace(/-/g, "")}${randomUUID().replace(/-/g, "")}`,
+            expiresAt: new Date(Date.now() + 3_600_000),
+          },
+        }),
+      );
+
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "reset-staff-password",
+        membershipId: school.teacherMembershipId,
+        initialPassword: "Temporary-Pass-100",
+      }));
+      expectStatus(result, 200);
+      expect(String(result.body.message)).toMatch(/must change this password at first sign-in/i);
+      expect(String(result.body.message)).toMatch(/SchoolDesk does not send it/i);
+      // The password is never echoed back, and neither is its hash: this response is read
+      // by a browser and may be logged by a proxy on the way.
+      expect(JSON.stringify(result.body)).not.toContain("Temporary-Pass-100");
+
+      const after = await membershipOf(school.teacherMembershipId);
+      expect(after?.user.mustChangePassword).toBe(true);
+      expect(after?.user.passwordHash).not.toBe(before?.user.passwordHash);
+      // The account is still usable: waiting to change a password is not being paused.
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      const kwame = (directory.body.staff as Json[]).find((member) => member.fullName === "Kwame Mensah");
+      expect(kwame?.mustChangePassword).toBe(true);
+      expect(kwame?.canSignIn).toBe(true);
+      expect((directory.body.counts as Json).awaitingFirstSignIn).toBeGreaterThanOrEqual(1);
+
+      const revoked = await inSchool(String(school.id), (tx) => tx.passwordResetToken.findUnique({ where: { id: token.id } }));
+      expect(revoked?.revokedAt).toBeInstanceOf(Date);
+      expect(revoked?.consumedAt).toBe(null);
+    });
+
+    it("refuses to let one administrator reset another's password", async () => {
+      await withSecondLeader(async (second) => {
+        const before = await membershipOf(second.membershipId);
+        expect(before?.user.passwordHash).toBeTruthy();
+
+        const result = await call(staffRoute.POST, post("/api/school/staff", {
+          action: "reset-staff-password",
+          membershipId: second.membershipId,
+          initialPassword: "Taken-Over-2026",
+        }));
+
+        expectStatus(result, 403);
+        expect(String(result.body.error)).toMatch(/platform operator/i);
+        expect(String(result.body.error)).toMatch(/not by a colleague/i);
+        const untouched = await membershipOf(second.membershipId);
+        // A created teacher already has to change its initial password, so the hash is the
+        // only thing that can show the refusal changed nothing.
+        expect(untouched?.user.passwordHash).toBe(before?.user.passwordHash);
+
+        // The directory said so before the click, which is why the button was not there:
+        // pausing a colleague who leads is allowed, taking over their account is not.
+        const directory = await call(staffRoute.GET, get("/api/school/staff"));
+        const ama = (directory.body.staff as Json[]).find((member) => member.fullName === "Ama Second");
+        expect(ama?.canPause).toBe(true);
+        expect(ama?.canResetPassword).toBe(false);
+        expect(String(ama?.blockedReason)).toMatch(/platform operator/i);
+      });
+    });
+
+    it("corrects a staff number, and refuses one another teacher already uses", async () => {
+      const corrected = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "update-staff-profile",
+        teacherProfileId: school.teacherProfileId,
+        staffNumber: "STF-01A",
+        jobTitle: "Class Teacher, Basic 3",
+      }));
+      expectStatus(corrected, 200);
+      expect(String(corrected.body.message)).toMatch(/Kwame Mensah's details were updated/);
+      expect(String(corrected.body.message)).toMatch(/STF-01 → STF-01A/);
+
+      const profile = await inSchool(String(school.id), (tx) =>
+        tx.teacherProfile.findFirst({ where: { schoolId: String(school.id), id: String(school.teacherProfileId) } }),
+      );
+      expect(profile?.staffNumber).toBe("STF-01A");
+      expect(profile?.jobTitle).toBe("Class Teacher, Basic 3");
+
+      const ids = await staffIds();
+      const taken = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "update-staff-profile",
+        teacherProfileId: school.teacherProfileId,
+        staffNumber: "STF-02",
+      }));
+      expectStatus(taken, 409);
+      expect(String(taken.body.error)).toMatch(/already uses that staff number/i);
+      expect(JSON.stringify(taken.body)).not.toMatch(/route\.ts|tx\.|prisma|invocation/i);
+      expect(ids.amaProfileId).toBeTruthy();
+
+      const unchanged = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "update-staff-profile",
+        teacherProfileId: school.teacherProfileId,
+        staffNumber: "STF-01A",
+        jobTitle: "Class Teacher, Basic 3",
+      }));
+      expectStatus(unchanged, 409);
+      expect(String(unchanged.body.error)).toMatch(/Nothing to save/i);
+
+      const blank = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "update-staff-profile",
+        teacherProfileId: school.teacherProfileId,
+        jobTitle: "   ",
+      }));
+      expectStatus(blank, 400);
+      expect(String(blank.body.error)).toMatch(/job title cannot be blank/i);
+    });
+
+    it("moves a course from one teacher to another and the marks go with it", async () => {
+      const ids = await staffIds();
+      expect(ids.scienceAssignmentId, "the marks block assigned Science to the second teacher").toBeTruthy();
+      const assessmentBefore = await inSchool(String(school.id), (tx) =>
+        tx.assessment.findFirst({ where: { schoolId: String(school.id), subjectId: String(ids.scienceSubjectId) }, select: { id: true, title: true } }),
+      );
+
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "reassign-course",
+        assignmentId: ids.scienceAssignmentId,
+        teacherProfileId: school.teacherProfileId,
+      }));
+      expectStatus(result, 200);
+      expect(String(result.body.message)).toMatch(/Basic 3 A Science was moved from Ama Second to Kwame Mensah/);
+
+      const assignment = await inSchool(String(school.id), (tx) =>
+        tx.classSubjectAssignment.findFirst({ where: { schoolId: String(school.id), id: String(ids.scienceAssignmentId) } }),
+      );
+      expect(assignment?.teacherProfileId).toBe(school.teacherProfileId);
+
+      // The course keeps its assessments and every mark already saved. Who may add to
+      // them changed; what was recorded did not.
+      const assessmentAfter = await inSchool(String(school.id), (tx) =>
+        tx.assessment.findFirst({ where: { schoolId: String(school.id), subjectId: String(ids.scienceSubjectId) }, select: { id: true, title: true } }),
+      );
+      expect(assessmentAfter).toEqual(assessmentBefore);
+
+      // The new owner can now reach it, and the old one cannot.
+      signInAs(teacherContext());
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(directory, 200);
+      const kwame = (directory.body.staff as Json[]).find((member) => member.fullName === "Kwame Mensah");
+      expect((kwame?.courses as Json[]).map((course) => String(course.subjectName))).toContain("Science");
+      const ama = (directory.body.staff as Json[]).find((member) => member.fullName === "Ama Second");
+      expect((ama?.courses as Json[]).map((course) => String(course.subjectName))).not.toContain("Science");
+      signInAs(adminContext());
+
+      const same = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "reassign-course",
+        assignmentId: ids.scienceAssignmentId,
+        teacherProfileId: school.teacherProfileId,
+      }));
+      expectStatus(same, 409);
+      expect(String(same.body.error)).toMatch(/already teaches/i);
+    });
+
+    it("refuses to hand a course to a teacher who cannot sign in", async () => {
+      const ids = await staffIds();
+      const paused = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: ids.amaMembershipId,
+        status: "SUSPENDED",
+        reason: "On unpaid leave until the new term.",
+      }));
+      expectStatus(paused, 200);
+
+      try {
+        const result = await call(staffRoute.POST, post("/api/school/staff", {
+          action: "reassign-course",
+          assignmentId: ids.scienceAssignmentId,
+          teacherProfileId: ids.amaProfileId,
+        }));
+        expectStatus(result, 409);
+        expect(String(result.body.error)).toMatch(/cannot sign in to this school/i);
+
+        const assignment = await inSchool(String(school.id), (tx) =>
+          tx.classSubjectAssignment.findFirst({ where: { schoolId: String(school.id), id: String(ids.scienceAssignmentId) } }),
+        );
+        expect(assignment?.teacherProfileId).toBe(school.teacherProfileId);
+      } finally {
+        const restored = await call(staffRoute.POST, post("/api/school/staff", {
+          action: "set-staff-status",
+          membershipId: ids.amaMembershipId,
+          status: "ACTIVE",
+        }));
+        expectStatus(restored, 200);
+      }
+    });
+
+    it("removes an assignment, and the course stops being teachable", async () => {
+      const ids = await staffIds();
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "remove-assignment",
+        assignmentId: ids.scienceAssignmentId,
+      }));
+      expectStatus(result, 200);
+      expect(String(result.body.message)).toMatch(/Kwame Mensah no longer teaches Basic 3 A Science/);
+      expect(String(result.body.message)).toMatch(/Marks already saved are kept/i);
+
+      expect(await inSchool(String(school.id), (tx) =>
+        tx.classSubjectAssignment.count({ where: { schoolId: String(school.id), id: String(ids.scienceAssignmentId) } }),
+      )).toBe(0);
+      // The assessments and the marks survive the removal.
+      expect(await inSchool(String(school.id), (tx) =>
+        tx.assessment.count({ where: { schoolId: String(school.id), subjectId: String(ids.scienceSubjectId) } }),
+      )).toBeGreaterThan(0);
+
+      // And the gate the results route enforces now refuses the course outright, which is
+      // the point of removing an assignment instead of leaving it pointing at somebody
+      // who no longer teaches it.
+      const refused = await call(resultsRoute.POST, post("/api/school/results", {
+        action: "create-assessment",
+        classId: school.classId,
+        subjectId: ids.scienceSubjectId,
+        title: "Science Test 2",
+        assessmentDate: dayKey(-1),
+        maxScore: "50.00",
+      }));
+      expectStatus(refused, 403);
+
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      const kwame = (directory.body.staff as Json[]).find((member) => member.fullName === "Kwame Mensah");
+      expect((kwame?.courses as Json[]).map((course) => String(course.subjectName))).not.toContain("Science");
+      // Mathematics stays his: removing one course is not removing the teacher.
+      expect((kwame?.courses as Json[]).map((course) => String(course.subjectName))).toContain("Mathematics");
+    });
+
+    it("refuses to pause the last leadership account that can sign in", async () => {
+      await withSecondLeader(async (second) => {
+        // Two leadership accounts can sign in, so pausing one of them is allowed.
+        const first = await call(staffRoute.POST, post("/api/school/staff", {
+          action: "set-staff-status",
+          membershipId: second.membershipId,
+          status: "SUSPENDED",
+          reason: "Handing over for the vacation.",
+        }));
+        expectStatus(first, 200);
+
+        // One can now, and it is the caller's own. The count is read inside the
+        // transaction rather than trusted from the page that offered the button, so the
+        // click that was allowed a moment ago is refused now.
+        //
+        // The caller here is the account that was just paused, which a real session could
+        // not be: `requireActiveSchoolContext` refuses it at the door. This harness fakes
+        // the session, so the assertion is about the guard itself — defence in depth that
+        // has to hold even if that door were ever relaxed, and the rule that stops two
+        // administrators in two tabs from pausing each other down to nobody.
+        signInAs(memberContext({ ...school, userId: second.userId, membershipId: second.membershipId }, ["HEADTEACHER"]));
+        const last = await call(staffRoute.POST, post("/api/school/staff", {
+          action: "set-staff-status",
+          membershipId: school.membershipId,
+          status: "SUSPENDED",
+          reason: "And now nobody can administer the school.",
+        }));
+        expectStatus(last, 409);
+        expect(String(last.body.error)).toMatch(/last leadership account/i);
+        expect((await membershipOf(school.membershipId))?.status).toBe("ACTIVE");
+
+        // Bringing the paused leader back is always allowed, including by the leader who
+        // is now the only one standing: the guard must never be the reason a stranded
+        // school cannot be recovered.
+        signInAs(adminContext());
+        const restored = await call(staffRoute.POST, post("/api/school/staff", {
+          action: "set-staff-status",
+          membershipId: second.membershipId,
+          status: "ACTIVE",
+        }));
+        expectStatus(restored, 200);
+        expect((await membershipOf(second.membershipId))?.status).toBe("ACTIVE");
+      });
+    });
+
+    it("refuses a teacher to change anything at all", async () => {
+      const ids = await staffIds();
+      signInAs(teacherContext());
+
+      const refused = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: ids.amaMembershipId,
+        status: "SUSPENDED",
+        reason: "A colleague who does not run the school.",
+      }));
+      expectStatus(refused, 403);
+      expect((await membershipOf(ids.amaMembershipId))?.status).toBe("ACTIVE");
+    });
+
+    it("refuses another school's member of staff, and says nothing about them", async () => {
+      signInAs(otherAdminContext());
+      const result = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: school.teacherMembershipId,
+        status: "SUSPENDED",
+        reason: "An administrator from a different school.",
+      }));
+
+      expectStatus(result, 404);
+      expect(String(result.body.error)).toMatch(/does not belong to this school/i);
+      expect(String(result.body.error)).not.toMatch(/Kwame/);
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(directory, 200);
+      expect((directory.body.staff as Json[]).map((member) => String(member.fullName))).not.toContain("Kwame Mensah");
+      signInAs(adminContext());
+      expect((await membershipOf(school.teacherMembershipId))?.status).toBe("ACTIVE");
+    });
+
+    it("records every staff change in the school's activity log", async () => {
+      const entries = await inSchool(String(school.id), (tx) =>
+        tx.schoolAuditLog.findMany({
+          where: {
+            schoolId: String(school.id),
+            action: {
+              in: [
+                "STAFF_MEMBERSHIP_PAUSED",
+                "STAFF_MEMBERSHIP_REACTIVATED",
+                "STAFF_PROFILE_UPDATED",
+                "TEACHER_ASSIGNMENT_REMOVED",
+                "TEACHER_ASSIGNMENT_REASSIGNED",
+                "STAFF_PASSWORD_RESET",
+              ],
+            },
+          },
+          select: { action: true, actorUserId: true, details: true },
+        }),
+      );
+      const actions = entries.map((entry) => entry.action).sort();
+      expect(actions).toContain("STAFF_MEMBERSHIP_PAUSED");
+      expect(actions).toContain("STAFF_MEMBERSHIP_REACTIVATED");
+      expect(actions).toContain("STAFF_PROFILE_UPDATED");
+      expect(actions).toContain("TEACHER_ASSIGNMENT_REMOVED");
+      expect(actions).toContain("TEACHER_ASSIGNMENT_REASSIGNED");
+      expect(actions).toContain("STAFF_PASSWORD_RESET");
+      // Attributed to the administrator who clicked, not to the person being changed.
+      expect(entries.every((entry) => entry.actorUserId === school.userId || entry.actorUserId === school.teacherUserId)).toBe(true);
+
+      // The reset is recorded and the password is not: the log is rendered on screen and
+      // downloaded as CSV by anybody with leadership.
+      const reset = entries.find((entry) => entry.action === "STAFF_PASSWORD_RESET");
+      const rendered = JSON.stringify(reset?.details ?? {});
+      expect(rendered).toMatch(/Kwame Mensah/);
+      expect(rendered).not.toMatch(/Temporary-Pass-100/);
+      expect(rendered).not.toMatch(/\$2[aby]\$/);
+
+      const reassignment = entries.find((entry) => entry.action === "TEACHER_ASSIGNMENT_REASSIGNED");
+      expect(JSON.stringify(reassignment?.details ?? {})).toMatch(/Ama Second/);
     });
   });
 });
