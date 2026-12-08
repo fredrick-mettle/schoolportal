@@ -66,6 +66,9 @@ const accounts = {
 const FIXTURES = {
   schoolId: "5eed0000-0000-4000-8000-000000000001",
   classId: "5eed0000-0000-4000-8000-000000000015",
+  // Basic 4 A: an import is poured here so the messages checks, which count Basic 3's
+  // guardians and absence alerts, see exactly the register they were written against.
+  otherClassId: "5eed0000-0000-4000-8000-000000000016",
   academicYearId: "5eed0000-0000-4000-8000-000000000003",
   pupils: ["5eed0000-0000-4000-8000-000000000065", "5eed0000-0000-4000-8000-000000000066"],
 };
@@ -337,6 +340,178 @@ async function main() {
         skip("the platform console's view of school messages", `${accounts.platform} is not a Super Admin on this instance`);
       }
     }
+  }
+
+  // ── Importing a register ───────────────────────────────────────────────────
+  const importPage = await get(head.cookies, "/dashboard/students/import");
+  check(
+    "the import screen renders",
+    importPage.status === 200 && !turnedAway(importPage, "/unauthorized"),
+    `status ${importPage.status}`,
+  );
+  check(
+    "the screen explains that a file is checked before anything is written",
+    /Check the file first/.test(importPage.text) && /Download the template/.test(importPage.text),
+  );
+  check(
+    "the pupils screen links to the import screen",
+    /href="\/dashboard\/students\/import"/.test((await get(head.cookies, "/dashboard/students")).text),
+  );
+
+  const template = await get(head.cookies, "/api/school/imports/template");
+  check(
+    "the template downloads as a CSV of column names",
+    template.status === 200 &&
+      /text\/csv/.test(template.headers.get("content-type") ?? "") &&
+      /Admission Number/.test(template.text) &&
+      /Guardian 1 Phone/.test(template.text),
+    `${template.text.length} bytes`,
+  );
+  check(
+    "the template carries no pupil that would be imported by accident",
+    template.text.trim().split(/\r?\n/).length === 1,
+    `${template.text.trim().split(/\r?\n/).length} line(s)`,
+  );
+  if (teacher.session.user?.id) {
+    check("a teacher is kept out of the import screen", turnedAway(await get(teacher.cookies, "/dashboard/students/import"), "/unauthorized"));
+    const refusedImport = await send(teacher.cookies, "POST", "/api/school/imports", {
+      action: "preview-student-import",
+      fileName: "register.csv",
+      fileText: "Admission Number,Full Name\nT-1,Teacher Pupil\n",
+      classId: FIXTURES.otherClassId,
+      startsOn: today,
+    });
+    check("a teacher is refused the import API", refusedImport.status === 403 && /administrator or headteacher/i.test(refusedImport.text), `status ${refusedImport.status}`);
+  } else {
+    skip("the teacher gate on the import screen", `${accounts.teacher} could not sign in`);
+  }
+
+  if (READ_ONLY) {
+    skip("importing a register", "--read-only was passed");
+  } else {
+    const stamp = Date.now().toString().slice(-6);
+    const register = [
+      "Admission Number,Full Name,Gender,Date of Birth,Class,Guardian 1 Name,Guardian 1 Relationship,Guardian 1 Phone,House",
+      `IMP-${stamp}A,Ama Imported,Female,04/05/2016,Basic 4 A,Kojo Imported,Father,024412${stamp.slice(-4)},Ako`,
+      `IMP-${stamp}B,Kofi Imported,Male,2016-11-02,,Esi Imported,Mother,024413${stamp.slice(-4)},`,
+      // The same admission number twice in one sheet: the second line is refused, and
+      // the file carries on rather than stopping at the first bad row.
+      `IMP-${stamp}A,Duplicate Imported,,,,,,,`,
+    ].join("\n");
+
+    const previewed = await send(head.cookies, "POST", "/api/school/imports", {
+      action: "preview-student-import",
+      fileName: `basic-4-${stamp}.csv`,
+      fileText: register,
+      classId: FIXTURES.otherClassId,
+      startsOn: today,
+    });
+    check(
+      "a file can be checked before anything is written",
+      previewed.status === 200 && previewed.body.mode === "dry-run" && previewed.body.jobId === null,
+      String(previewed.body.message ?? JSON.stringify(previewed.body)).slice(0, 140),
+    );
+    check(
+      "the preview counts what would be added and what would not",
+      previewed.body.created === 2 && previewed.body.failed === 1 && previewed.body.skipped === 0,
+      `created ${previewed.body.created}, skipped ${previewed.body.skipped}, failed ${previewed.body.failed}`,
+    );
+    check(
+      "the preview names the line a row came from and why it was refused",
+      /already on line 2/.test(String(previewed.body.outcomes?.[2]?.message ?? "")),
+      String(previewed.body.outcomes?.[2]?.message ?? "").slice(0, 120),
+    );
+    check(
+      "the preview says which columns it ignored",
+      (previewed.body.ignoredColumns ?? []).includes("House"),
+      String(previewed.body.ignoredColumns ?? ""),
+    );
+
+    const beforeImport = await send(head.cookies, "POST", "/api/school/students", { action: "search-students", query: "Imported" });
+    check(
+      "the preview wrote no pupil",
+      beforeImport.status === 200 && (beforeImport.body.students ?? []).length === 0,
+      `${(beforeImport.body.students ?? []).length} found`,
+    );
+
+    const imported = await send(head.cookies, "POST", "/api/school/imports", {
+      action: "run-student-import",
+      fileName: `basic-4-${stamp}.csv`,
+      fileText: register,
+      classId: FIXTURES.otherClassId,
+      startsOn: today,
+    });
+    check(
+      "the same file can then be imported",
+      imported.status === 201 && imported.body.created === 2 && imported.body.failed === 1,
+      String(imported.body.message ?? JSON.stringify(imported.body)).slice(0, 140),
+    );
+
+    const afterImport = await send(head.cookies, "POST", "/api/school/students", { action: "search-students", query: "Imported" });
+    check(
+      "the imported pupils are on the register",
+      afterImport.status === 200 && (afterImport.body.students ?? []).length === 2,
+      `${(afterImport.body.students ?? []).length} found`,
+    );
+    const placedIn = (afterImport.body.students ?? []).map((pupil) => pupil.enrollments?.[0]?.schoolClass?.name ?? "unplaced");
+    check("both were placed in the class the file named", placedIn.every((name) => name === "Basic 4"), String(placedIn));
+
+    const history = await get(head.cookies, "/api/school/imports");
+    const newest = (JSON.parse(history.text).jobs ?? [])[0] ?? {};
+    check(
+      "the import is listed in the school's history",
+      history.status === 200 && newest.status === "COMPLETED" && newest.rowCount === 3 && newest.createdCount === 2 && newest.failedCount === 1,
+      JSON.stringify(newest).slice(0, 160),
+    );
+    check("the history says who uploaded the file", /Mrs Eleanor Addo|head@/.test(String(newest.startedBy ?? "")), String(newest.startedBy ?? ""));
+
+    const detail = await get(head.cookies, `/api/school/imports/${newest.id ?? ""}`);
+    const detailRows = (JSON.parse(detail.text).job ?? {}).rows ?? [];
+    check(
+      "a past import can be read back row by row",
+      detail.status === 200 && detailRows.length === 3 && detailRows[2]?.status === "FAILED",
+      `${detailRows.length} rows`,
+    );
+
+    const again = await send(head.cookies, "POST", "/api/school/imports", {
+      action: "run-student-import",
+      fileName: `basic-4-${stamp}-again.csv`,
+      fileText: register,
+      classId: FIXTURES.otherClassId,
+      startsOn: today,
+    });
+    check(
+      "uploading the same register twice adds nobody twice",
+      again.status === 201 && again.body.created === 0 && again.body.skipped === 2,
+      String(again.body.message ?? JSON.stringify(again.body)).slice(0, 140),
+    );
+
+    const unreadable = await send(head.cookies, "POST", "/api/school/imports", {
+      action: "run-student-import",
+      fileName: `unreadable-${stamp}.csv`,
+      fileText: "Pupil,Contact\nAma Mensah,0244000111\n",
+      classId: FIXTURES.otherClassId,
+      startsOn: today,
+    });
+    check(
+      "a file with no admission number column is refused with a reason",
+      unreadable.status === 400 && /Admission Number/.test(unreadable.text),
+      unreadable.text.slice(0, 140),
+    );
+    const afterRefusal = await get(head.cookies, "/api/school/imports");
+    const refusedJob = (JSON.parse(afterRefusal.text).jobs ?? [])[0] ?? {};
+    check(
+      "a refused file is still on record",
+      refusedJob.status === "FAILED" && refusedJob.fileName === `unreadable-${stamp}.csv` && /Admission Number/.test(String(refusedJob.error ?? "")),
+      JSON.stringify(refusedJob).slice(0, 160),
+    );
+
+    const importLog = await get(head.cookies, "/api/school/activity/export");
+    check("importing reached the audit log", /Pupil file imported/.test(importLog.text) && /Pupil import file rejected/.test(importLog.text));
+    check(
+      "the import screen shows the history it just wrote",
+      /Recent imports/.test((await get(head.cookies, "/dashboard/students/import")).text),
+    );
   }
 
   // ── Platform administrator ─────────────────────────────────────────────────

@@ -78,6 +78,8 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   STUDENT_CONSENT_CLEARED: { label: "Data consent cleared", group: "students" },
   STUDENT_PHOTO_UPLOADED: { label: "Pupil photo uploaded", group: "students" },
   STUDENT_PHOTO_REMOVED: { label: "Pupil photo removed", group: "students" },
+  STUDENT_IMPORT_APPLIED: { label: "Pupil file imported", group: "students" },
+  STUDENT_IMPORT_REJECTED: { label: "Pupil import file rejected", group: "students" },
 
   // Attendance
   ATTENDANCE_MARKS_SAVED: { label: "Attendance register saved", group: "attendance" },
@@ -153,6 +155,7 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   TermResultFinalization: "Term results",
   TermResultFinalizationEntry: "Result comment",
   ActivityLog: "Activity log",
+  ImportJob: "Imported file",
 };
 
 /** Detail keys whose generic rendering would be unclear. */
@@ -171,6 +174,12 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   reasonLength: "Reason length (characters)",
   recordType: "Export contents",
   truncated: "Cut off at the export ceiling",
+  fileName: "File",
+  rowCount: "Rows in the file",
+  createdCount: "Pupils added",
+  skippedCount: "Rows skipped",
+  failedCount: "Rows refused",
+  reason: "Reason",
 };
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);

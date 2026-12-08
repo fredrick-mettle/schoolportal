@@ -18,6 +18,7 @@ import {
   Trash2,
   UserRound,
   UsersRound,
+  FileSpreadsheet,
 } from "lucide-react";
 import { buttonClassName } from "@/components/ui/button";
 import { formatGhanaDate } from "@/lib/format";
@@ -198,7 +199,10 @@ export function StudentManager({ data, defaultEnrollmentDate }: { data: StudentM
     <div className="space-y-5">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div><p className="eyebrow">Student records</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Students and guardians</h1><p className="mt-1.5 max-w-2xl text-sm leading-6 text-slate-500">Manage student profiles and current class placements. Parent contacts are linked to the student; parent sign-in is not enabled yet.</p></div>
-        <Link href="/dashboard/setup" className={buttonClassName("secondary", "min-h-10 text-xs")}><CalendarDays size={15} /> School setup</Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link href="/dashboard/students/import" className={buttonClassName("secondary", "min-h-10 text-xs")}><FileSpreadsheet size={15} /> Import a register</Link>
+          <Link href="/dashboard/setup" className={buttonClassName("secondary", "min-h-10 text-xs")}><CalendarDays size={15} /> School setup</Link>
+        </div>
       </div>
 
       <div className="grid gap-3 sm:grid-cols-3">

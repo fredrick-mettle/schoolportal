@@ -1,4 +1,4 @@
-# SchoolDesk user guide — Phases 1–15
+# SchoolDesk user guide — Phases 1–16
 
 ## School administrator / headteacher
 
@@ -44,9 +44,21 @@ An active student record may carry one private profile photograph. Open the stud
 
 **Guardian contacts.** Open a student's details to add, correct, or unlink a contact without re-creating the student. A contact is identified by their Ghana phone number, so re-entering a number that already belongs to a guardian in the school links that same person rather than creating a second one; if that guardian is already linked to the child, the existing link is updated instead of duplicated. Up to four contacts may be linked, and exactly one may be marked primary — the office uses that contact first. Unlinking removes only this child's link: the guardian account, their other children, and all history stay in the records. Name and email live on the guardian's SchoolDesk account, so they can only be changed here while that account belongs to this school alone.
 
-Guardian contacts are stored as invited school memberships for future parent access. They cannot sign in yet; no OTP, SMS, WhatsApp message, or invitation is sent. Class transfers, re-enrollment, and bulk import are not implemented.
+Guardian contacts are stored as invited school memberships for future parent access. They cannot sign in yet; no OTP, SMS, WhatsApp message, or invitation is sent. Class transfers and re-enrollment are not implemented; a whole register can be added at once, and the next section says how.
 
 **Guardian consent.** In the same panel, record the school's consent decision for processing that child's data: how it was collected (signed form, verbal statement witnessed by staff, WhatsApp/SMS reply, email, or another documented method), the date it was collected, and an optional reference such as a form number. A partially completed record is rejected, and a future collection date is refused. The student list shows who is still missing consent, and clearing a record is explicit and audit-logged. This is the school's own record of a decision — not an electronic signature, not a legal opinion, and not a substitute for delivering a privacy notice. Recording consent never blocks the rest of the workspace; the school decides what an unconsented record may be used for.
+
+### Import a register from a spreadsheet
+
+1. Open **Students**, then **Import a register** (School Admins and Headteachers only), and download the template. Fill in one line per pupil and keep the header row: the columns are matched by name, so `Admission No`, `admission_number` and `Pupil Name` are all understood, and any column the importer does not know is listed as ignored rather than read into the wrong field.
+2. Choose the file, the class these pupils join, and the enrolment date. The date must fall inside the active academic year, which the screen states. Pick a different class per file, or put a `Class` column in the file and name one of the school's active classes per row — that is how one file carries a whole intake across several registers.
+3. Press **Check the file first**. Every row comes back with the line number it came from and one of three outcomes: **added**, **skipped** (already enrolled, so nothing was changed), or **not added**, with the reason in words. Nothing has been written at this point — the check runs the real import and then undoes it, so what it shows is what the import will do, not a guess.
+4. Read the list, fix the spreadsheet, and check again if anything needs fixing. The **Import the pupils** button only unlocks once the file, the class and the date are still the ones that were checked; change any of them and the check is thrown away.
+5. Press **Import the pupils**. Rows that can be written are written; rows that cannot are reported and the rest of the file carries on. Under the list, **Recent imports** keeps every file this school uploaded with its counts and who uploaded it, and each one opens to show what happened to every row — which is the answer to "what did the office do with that register" the following morning.
+
+**What each column accepts.** `Admission Number` and `Full Name` are required; an admission number is unique in the school and its case is ignored, so `adm-14` and `ADM-14` are the same pupil. `Gender` takes Female, Male or empty. `Date of Birth` takes `dd/mm/yyyy` or `yyyy-mm-dd`, and a date that is not a real calendar date, or is in the future, is refused rather than guessed. `Guardian 1` to `Guardian 4` each take a name, a relationship such as Mother or Father, and a Ghana phone number; Guardian 1 becomes the primary contact, and empty slots are simply skipped. A phone number may be written `0244 000 000`, `+233244000000` or `233244000000`, but two guardians on the same row cannot share one.
+
+**What it will not do.** A guardian phone number that already belongs to a member of staff, to a disabled account, or to an account that has set a password is refused on that row — the number identifies a person, and the importer will not quietly re-assign one. An import only ever adds: it does not rename a pupil, move one to another class, or change a guardian, and a file that tries is refused row by row rather than half-applied. A file carries at most 200 pupils and 1 MB, because one import has to finish inside one request; a whole-school roll is imported one class at a time, which is how the office usually has it anyway. Marks, report cards, staff and fee structures are not imported.
 
 ### Manage class fees and invoices
 
