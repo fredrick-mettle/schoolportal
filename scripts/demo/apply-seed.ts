@@ -131,6 +131,7 @@ export function censusSql(): string {
       (SELECT count(*)::text FROM "Term" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "terms",
       (SELECT count(*)::text FROM "SchoolClass" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "classes",
       (SELECT count(*)::text FROM "Subject" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "subjects",
+      (SELECT count(*)::text FROM "CalendarEvent" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "calendarEvents",
       (SELECT coalesce(sum("totalAmount"), 0)::text FROM "StudentInvoice" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "billed",
       (SELECT coalesce(sum("discountAmount"), 0)::text FROM "StudentInvoice" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "waived",
       (SELECT coalesce(sum("amountPaid"), 0)::text FROM "StudentInvoice" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "collected",

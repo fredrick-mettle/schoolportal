@@ -20,7 +20,9 @@ const navigation = [
   // written only by leadership, which the service decides rather than the nav.
   { label: "Staff & classes", icon: UsersRound, href: "/dashboard/staff", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "BURSAR", "TEACHER"] as SchoolRole[] },
   { label: "Messages", icon: MessageCircleMore, href: "/dashboard/messages", ready: true, adminOnly: true },
-  { label: "Calendar", icon: CalendarDays, href: "#calendar", ready: false, adminOnly: false },
+  // Read by every member of staff — when the school is closed is not a leadership secret —
+  // and written only by leadership, which the service decides rather than the nav.
+  { label: "Calendar", icon: CalendarDays, href: "/dashboard/calendar", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "BURSAR", "TEACHER"] as SchoolRole[] },
 ];
 
 const roleNames: Record<string, string> = {
@@ -52,7 +54,7 @@ export function AppShell({
     if ("roles" in item && item.roles && !item.roles.some((role) => roles.includes(role))) return false;
     return true;
   });
-  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : pathname.startsWith("/dashboard/activity") ? "Activity log" : pathname.startsWith("/dashboard/staff") ? "Staff & classes" : pathname.startsWith("/dashboard/messages") ? "Messages" : "Overview";
+  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : pathname.startsWith("/dashboard/activity") ? "Activity log" : pathname.startsWith("/dashboard/staff") ? "Staff & classes" : pathname.startsWith("/dashboard/calendar") ? "School calendar" : pathname.startsWith("/dashboard/messages") ? "Messages" : "Overview";
 
   return (
     <div className="min-h-screen bg-[#f5f7fb]">

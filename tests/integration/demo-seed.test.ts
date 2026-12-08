@@ -85,6 +85,7 @@ describe("demo preview seed", () => {
       ['"Term"', "terms"],
       ['"SchoolClass"', "classes"],
       ['"Subject"', "subjects"],
+      ['"CalendarEvent"', "calendarEvents"],
     ];
     for (const [table, key] of tables) {
       await expect(countRows(db, table), `${table} row count`).resolves.toBe(expected[key]);

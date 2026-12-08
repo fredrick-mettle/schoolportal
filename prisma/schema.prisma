@@ -134,6 +134,20 @@ enum NotificationStatus {
   FAILED
 }
 
+/// What kind of day an event is. A holiday closes the school and no register is expected;
+/// an exam and an inset day are both days pupils or staff come in for something other
+/// than lessons; a meeting and a sports day belong to the term but change nobody's
+/// timetable. The categories exist so the calendar can be filtered by the question being
+/// asked — "when are we closed", "what is in exam week" — rather than read as one list.
+enum CalendarCategory {
+  HOLIDAY
+  EXAM
+  MEETING
+  INSET
+  SPORTS
+  OTHER
+}
+
 model User {
   id                    String                   @id @default(uuid()) @db.Uuid
   fullName              String
@@ -359,6 +373,7 @@ model SchoolClass {
   feeStructures FeeStructure[]
   invoices    StudentInvoice[]
   announcements Announcement[]
+  calendarEvents CalendarEvent[]
 
   @@unique([schoolId, name, stream])
   @@unique([id, schoolId])
@@ -800,16 +815,28 @@ model Announcement {
 }
 
 model CalendarEvent {
-  id          String   @id @default(uuid()) @db.Uuid
-  schoolId    String   @db.Uuid
+  id          String           @id @default(uuid()) @db.Uuid
+  schoolId    String           @db.Uuid
   title       String
   description String?
+  category    CalendarCategory @default(OTHER)
+  /// True for a whole day, or a run of whole days, where `startsAt` is the first day at
+  /// midnight and `endsAt` the last one. False for an event with a clock time, when both
+  /// are real timestamps. Storing a holiday as 00:00-23:59 would make every duration a
+  /// lie and every comparison a special case.
+  allDay      Boolean          @default(true)
   startsAt    DateTime
   endsAt      DateTime?
-  createdAt   DateTime @default(now())
-  school      School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  /// Narrows an event to one register — a class excursion, a class meeting with its
+  /// parents — and is null for the whole school.
+  classId     String?          @db.Uuid
+  createdAt   DateTime         @default(now())
+  school      School           @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  schoolClass SchoolClass?     @relation(fields: [classId, schoolId], references: [id, schoolId], onDelete: Cascade)
 
+  @@unique([schoolId, title, startsAt])
   @@index([schoolId, startsAt])
+  @@index([schoolId, classId])
 }
 
 model SchoolAuditLog {

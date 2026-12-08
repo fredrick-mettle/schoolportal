@@ -151,6 +151,14 @@ function turnedAway(response, target) {
   );
 }
 
+/**
+ * React separates a dynamic value from the text around it with an HTML comment, so
+ * "Paused<!-- --> on <!-- -->1 December 2026" is what the screen really sends. Every
+ * assertion about a rendered sentence reads a copy without them.
+ */
+function plainText(html) {
+  return html.replaceAll("<!-- -->", "");
+}
 function rowsIn(csvText) {
   const match = csvText.match(/"Rows matching the filters","(\d+)"/);
   return match ? Number(match[1]) : null;
@@ -1020,10 +1028,6 @@ async function main() {
         /who cannot sign in/.test(gapPage.text),
       `${gapDirectory.counts.orphanedCourses} orphaned`,
     );
-    // React separates a dynamic value from the text around it with an HTML comment, so
-    // "Paused<!-- --> on <!-- -->1 December 2026" is what the screen really sends: read
-    // rendered sentences through a copy without them.
-    const plainText = (html) => html.replaceAll("<!-- -->", "");
     check(
       "the screen keeps the reason somebody gave, in their words",
       /Paused on \d/.test(plainText(gapPage.text)) && /study leave until the new term/.test(plainText(gapPage.text)),
@@ -1196,6 +1200,416 @@ async function main() {
     check(
       "the activity screen shows what the download shows",
       (await get(head.cookies, "/dashboard/activity")).text.includes("Staff account paused"),
+    );
+  }
+
+  // ── School calendar ────────────────────────────────────────────────────────
+  // The screen every member of staff reads and only leadership writes. Checked from both
+  // sides, and left as it was found: everything this section adds is taken off again at
+  // the end, because a demo workspace that accumulates a holiday per run stops being a
+  // workspace anybody can reason about.
+  const calendarPage = await get(head.cookies, "/dashboard/calendar");
+  const calendarText = plainText(calendarPage.text);
+  check(
+    "the school calendar screen renders",
+    calendarPage.status === 200 && !turnedAway(calendarPage, "/unauthorized") && /School calendar/.test(calendarText),
+    `status ${calendarPage.status}`,
+  );
+  check("the sidebar links to it instead of promising it later", /href="\/dashboard\/calendar"/.test(overview.text) && !/Calendar is scheduled for a later build phase/.test(overview.text));
+  check(
+    "the screen says what it is for, and who may change it",
+    /What happens inside the academic year/.test(calendarText) && /Leadership can make changes/.test(calendarText),
+  );
+  check(
+    "the screen counts the days the school is closed and the events still to come",
+    /In this window/.test(calendarText) && /Still to come/.test(calendarText) && /Holidays ahead/.test(calendarText),
+  );
+  check(
+    "the screen reads the running term from School setup rather than inventing one",
+    /Terms in this window/.test(calendarText) && /Michaelmas/.test(calendarText) && /Running now/.test(calendarText),
+  );
+  check(
+    "the screen offers to download what it lists",
+    /Download CSV/.test(calendarText) && /\/api\/school\/calendar\/export/.test(calendarPage.text),
+  );
+  check(
+    "the screen offers the window control, and an empty window has words for itself",
+    /Narrow the window/.test(calendarText) && /Nothing on the calendar in this window/.test(
+      // The empty state is rendered by the same component; asked for a window nobody can
+      // have an event in, it says so rather than showing a blank card.
+      plainText((await get(head.cookies, "/dashboard/calendar?from=1995-01-01&to=1995-01-02")).text),
+    ),
+  );
+
+  const calendarResponse = await get(head.cookies, "/api/school/calendar");
+  const calendarData = JSON.parse(calendarResponse.text);
+  check(
+    "the calendar API answers with the window and the categories it holds",
+    calendarResponse.status === 200 && Array.isArray(calendarData.events) && Array.isArray(calendarData.months) && (calendarData.categories ?? []).length === 6,
+    `status ${calendarResponse.status}`,
+  );
+  check("the calendar defaults to a window that covers the term", /Michaelmas|2026/.test(String(calendarData.activeTerm?.name ?? "")) && Boolean(calendarData.range?.from) && Boolean(calendarData.range?.to), String(calendarData.activeTerm?.name ?? "no active term"));
+  check("leadership may change the calendar a teacher may only read", calendarData.canManage === true);
+  // The demo workspace arrives with a year's calendar on it, so the screen is the thing a
+  // visitor sees rather than an empty state they have to fill in before judging it.
+  const seededEvents = calendarData.events ?? [];
+  check(
+    "the demo workspace arrives with a year of dates already on the calendar",
+    seededEvents.length >= 10 &&
+      seededEvents.some((row) => row.title === "Farmers' Day") &&
+      seededEvents.some((row) => row.title === "Mock examinations") &&
+      seededEvents.some((row) => row.title === "PTA meeting") &&
+      seededEvents.some((row) => row.title === "Speech and prize-giving day"),
+    `${seededEvents.length} event(s) in the window`,
+  );
+  check(
+    "a whole-school holiday, one class's excursion and a timed meeting are told apart",
+    seededEvents.some((row) => row.title === "Farmers' Day" && row.category === "HOLIDAY" && row.allDay === true && row.audienceLabel === "Whole school") &&
+      seededEvents.some((row) => row.title === "Basic 3 excursion to Aburi Gardens" && row.classId === FIXTURES.classId && row.audienceLabel === "Basic 3 A") &&
+      seededEvents.some((row) => row.title === "PTA meeting" && row.allDay === false && row.startTime === "15:00" && row.endTime === "17:00"),
+  );
+  check(
+    "every seeded event is labelled with the term it falls in except the one in the vacation",
+    seededEvents.filter((row) => row.termName === null).map((row) => row.title).join(",") === "Staff return for the Lent term" &&
+      seededEvents.some((row) => row.title === "Mock examinations" && row.termName === "Michaelmas"),
+  );
+  check(
+    "the days the running term is closed are counted from the holidays and from nothing else",
+    calendarData.counts.closureDaysInActiveTerm === 7 && /7 days in Michaelmas are marked as a whole-school holiday/.test(calendarText),
+    `${calendarData.counts.closureDaysInActiveTerm} day(s) closed`,
+  );
+  check(
+    "the count is a fact about the term, so a narrow window or a filter does not shrink it",
+    (JSON.parse((await get(head.cookies, `/api/school/calendar?from=${today}&to=${today}`)).text).counts ?? {}).closureDaysInActiveTerm === 7 &&
+      (JSON.parse((await get(head.cookies, "/api/school/calendar?category=MEETING")).text).counts ?? {}).closureDaysInActiveTerm === 7,
+  );
+  check(
+    "an event in the vacation is said to be outside every term rather than labelled with one",
+    calendarData.counts.outsideAnyTerm === 1 && /outside every term on record/.test(calendarText),
+  );
+  check(
+    "the events are grouped by month, which is how a notice board reads",
+    (calendarData.months ?? []).length >= 4 && (calendarData.months ?? []).every((month) => /^\w+ \d{4}$/.test(month.label)) && (calendarData.months ?? [])[0].events.length > 0,
+    (calendarData.months ?? []).map((month) => month.label).join(", "),
+  );
+  check(
+    "the next few dates are listed whatever month they fall in",
+    (calendarData.nextUp ?? []).length > 0 && (calendarData.nextUp ?? []).length <= 6 && /Next up/.test(calendarText),
+    `${(calendarData.nextUp ?? []).length} event(s) next`,
+  );
+  // The seed stores a class as a name and a stream — "Basic 3" and "A" — and the screen
+  // offers the two together, the way a register is written on a door.
+  const classLabels = (calendarData.classes ?? []).map((row) => `${row.name}${row.stream ? ` ${row.stream}` : ""}`);
+  check(
+    "the classes offered as an audience are the ones the school runs",
+    classLabels.includes("Basic 3 A") && classLabels.includes("Basic 4 A"),
+    classLabels.join(", ") || "no classes",
+  );
+  const bogusCategory = await get(head.cookies, "/api/school/calendar?category=BANANA");
+  check("a kind of event this calendar does not hold is refused", bogusCategory.status === 400 && /kind of event/i.test(bogusCategory.text), `status ${bogusCategory.status}`);
+  const bogusWindow = await get(head.cookies, "/dashboard/calendar?category=banana&from=not-a-date");
+  check(
+    "a filter the screen cannot read is explained, not silently applied",
+    /not recognised/.test(plainText(bogusWindow.text)) && /whole window is shown/.test(plainText(bogusWindow.text)),
+  );
+
+  if (teacher.session.user?.id) {
+    const teacherCalendar = await get(teacher.cookies, "/dashboard/calendar");
+    check(
+      "a teacher reaches the calendar",
+      teacherCalendar.status === 200 && !turnedAway(teacherCalendar, "/unauthorized"),
+      `status ${teacherCalendar.status}`,
+    );
+    const teacherCalendarText = plainText(teacherCalendar.text);
+    check(
+      "a teacher is told the calendar is read-only rather than shown buttons that fail",
+      /Read-only calendar/.test(teacherCalendarText) && /Adding and changing dates is done by a school administrator or headteacher/.test(teacherCalendarText) && !/Add an event/.test(teacherCalendarText),
+    );
+    const teacherCalendarApi = JSON.parse((await get(teacher.cookies, "/api/school/calendar")).text);
+    check("the API agrees, so no browser is holding a button it may not press", teacherCalendarApi.canManage === false);
+    const teacherWrite = await send(teacher.cookies, "POST", "/api/school/calendar", {
+      action: "create-event",
+      title: "Extra preparation day",
+      category: "INSET",
+      allDay: true,
+      startDate: today,
+    });
+    check(
+      "a teacher is refused every change to the calendar",
+      teacherWrite.status === 403 && /administrator or headteacher/.test(teacherWrite.text),
+      `status ${teacherWrite.status}`,
+    );
+  } else {
+    skip("a teacher's read-only calendar", `${accounts.teacher} could not sign in`);
+  }
+
+  if (READ_ONLY) {
+    skip("adding, changing and removing calendar events", "--read-only was passed");
+  } else {
+    const stamp = Date.now().toString().slice(-6);
+    const dayAfter = (offset) => {
+      const day = new Date(`${today}T00:00:00.000Z`);
+      day.setUTCDate(day.getUTCDate() + offset);
+      return day.toISOString().slice(0, 10);
+    };
+    // Counted before anything is added, so "left as it was found" means what it says on a
+    // workspace that already has a year of dates on it.
+    const baseline = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
+    const baselineCount = (baseline.counts ?? {}).inWindow ?? 0;
+    const holidayTitle = `Smoke holiday ${stamp}`;
+    const breakTitle = `Smoke break ${stamp}`;
+    const meetingTitle = `Smoke meeting ${stamp}`;
+    const created = [];
+
+    const holiday = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "create-event",
+      title: holidayTitle,
+      category: "HOLIDAY",
+      allDay: true,
+      startDate: dayAfter(5),
+      description: "Added by the smoke check and removed again at the end of it.",
+    });
+    check("a public holiday can be added through the API", holiday.status === 201 && Boolean(holiday.body.eventId), JSON.stringify(holiday.body).slice(0, 160));
+    if (holiday.body.eventId) created.push(String(holiday.body.eventId));
+
+    const listed = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
+    const holidayRow = (listed.events ?? []).find((row) => row.title === holidayTitle) ?? {};
+    check(
+      "the holiday comes back as a whole day with no invented clock time",
+      holidayRow.allDay === true && holidayRow.startTime === null && holidayRow.endTime === null && holidayRow.startDate === dayAfter(5) && holidayRow.endDate === null && holidayRow.dayCount === 1,
+      JSON.stringify(holidayRow).slice(0, 160),
+    );
+    check(
+      "the holiday is labelled with the term it falls in and with the whole school",
+      holidayRow.termName === listed.activeTerm?.name && Boolean(holidayRow.academicYearName) && holidayRow.audienceLabel === "Whole school",
+      String(holidayRow.termName ?? "no term"),
+    );
+    const runningTerm = (listed.terms ?? []).find((term) => term.isActive) ?? {};
+    check(
+      "the day is counted as one the school is closed",
+      (runningTerm.closureDays ?? []).includes(dayAfter(5)) && listed.counts.closureDaysInActiveTerm >= 1 && listed.counts.holidaysAhead >= 1,
+      `${listed.counts.closureDaysInActiveTerm} day(s) closed`,
+    );
+
+    const closurePage = plainText((await get(head.cookies, "/dashboard/calendar")).text);
+    check(
+      "the screen names the days no register is expected, so the count is not just a number",
+      /marked as a whole-school holiday/.test(closurePage) && /No register is expected on these days/.test(closurePage),
+    );
+
+    const breakRun = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "create-event",
+      title: breakTitle,
+      category: "HOLIDAY",
+      allDay: true,
+      startDate: dayAfter(9),
+      endDate: dayAfter(12),
+    });
+    check("a run of days can be added", breakRun.status === 201, JSON.stringify(breakRun.body).slice(0, 160));
+    if (breakRun.body.eventId) created.push(String(breakRun.body.eventId));
+    const breakListed = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
+    const breakRow = (breakListed.events ?? []).find((row) => row.title === breakTitle) ?? {};
+    check(
+      "the last day of a run is included, and the screen says how many days that is",
+      breakRow.endDate === dayAfter(12) && breakRow.dayCount === 4 && /\(4 days\)/.test(String(breakRow.datesLabel ?? "")),
+      String(breakRow.datesLabel ?? "no label"),
+    );
+    check(
+      "only the part of a run that falls inside the term is counted as a day closed",
+      ((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(dayAfter(9)) &&
+        !((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(dayAfter(12)),
+      `${breakListed.counts.closureDaysInActiveTerm} day(s) closed`,
+    );
+
+    const meeting = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "create-event",
+      title: meetingTitle,
+      category: "MEETING",
+      allDay: false,
+      startDate: dayAfter(6),
+      startTime: "15:00",
+      endTime: "17:00",
+      classId: FIXTURES.classId,
+      description: "Basic 3 A parents, in the assembly hall.",
+    });
+    check("an event with a clock time can be added for one class", meeting.status === 201 && /Basic 3 A/.test(String(meeting.body.message ?? "")), JSON.stringify(meeting.body).slice(0, 160));
+    if (meeting.body.eventId) created.push(String(meeting.body.eventId));
+    const meetingListed = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
+    const meetingRow = (meetingListed.events ?? []).find((row) => row.title === meetingTitle) ?? {};
+    check(
+      "a timed event keeps its times and its class",
+      meetingRow.allDay === false && meetingRow.startTime === "15:00" && meetingRow.endTime === "17:00" && meetingRow.audienceLabel === "Basic 3 A" && meetingRow.categoryLabel === "Meeting",
+      JSON.stringify(meetingRow).slice(0, 160),
+    );
+    check(
+      "a meeting closes nothing: it is not counted among the days the school is closed",
+      meetingListed.counts.closureDaysInActiveTerm === breakListed.counts.closureDaysInActiveTerm,
+      `${meetingListed.counts.closureDaysInActiveTerm} day(s) closed`,
+    );
+
+    const oneClass = JSON.parse((await get(head.cookies, `/api/school/calendar?classId=${FIXTURES.classId}`)).text);
+    check(
+      "the calendar can be narrowed to one class",
+      (oneClass.events ?? []).every((row) => row.classId === FIXTURES.classId) && (oneClass.events ?? []).some((row) => row.title === meetingTitle),
+      `${(oneClass.events ?? []).length} event(s)`,
+    );
+    const wholeSchool = JSON.parse((await get(head.cookies, "/api/school/calendar?classId=whole-school")).text);
+    check(
+      "and to the whole school, which leaves one class's business out",
+      (wholeSchool.events ?? []).every((row) => row.classId === null) && (wholeSchool.events ?? []).some((row) => row.title === holidayTitle),
+    );
+    const onlyHolidays = JSON.parse((await get(head.cookies, "/api/school/calendar?category=HOLIDAY")).text);
+    check(
+      "and to one kind of day, which is the question a notice board asks",
+      (onlyHolidays.events ?? []).every((row) => row.category === "HOLIDAY") && (onlyHolidays.events ?? []).some((row) => row.title === breakTitle) && !(onlyHolidays.events ?? []).some((row) => row.title === meetingTitle),
+    );
+    const narrowWindow = JSON.parse((await get(head.cookies, `/api/school/calendar?from=${dayAfter(6)}&to=${dayAfter(8)}`)).text);
+    check(
+      "a window asked for is the window answered, and an event that overlaps it is in it",
+      narrowWindow.range?.from === dayAfter(6) &&
+        narrowWindow.range?.to === dayAfter(8) &&
+        (narrowWindow.events ?? []).some((row) => row.title === meetingTitle) &&
+        !(narrowWindow.events ?? []).some((row) => row.title === holidayTitle),
+      `${(narrowWindow.events ?? []).length} event(s)`,
+    );
+
+    const twice = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "create-event",
+      title: holidayTitle.toLowerCase(),
+      category: "OTHER",
+      allDay: true,
+      startDate: dayAfter(5),
+    });
+    check(
+      "the same event twice on the same day is refused and the one already there is named",
+      twice.status === 409 && twice.text.includes(holidayTitle) && /already on the calendar/.test(twice.text),
+      `status ${twice.status}`,
+    );
+    const nonsense = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "create-event",
+      title: `Smoke nonsense ${stamp}`,
+      category: "HOLIDAY",
+      allDay: true,
+      startDate: dayAfter(2),
+      endDate: dayAfter(1),
+    });
+    check("an event that ends before it starts is refused in words", nonsense.status === 400 && /cannot be before the first/.test(nonsense.text), `status ${nonsense.status}`);
+    const noClock = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "create-event",
+      title: `Smoke assembly ${stamp}`,
+      category: "MEETING",
+      allDay: false,
+      startDate: dayAfter(3),
+    });
+    check("a timed event with no clock time is refused", noClock.status === 400 && /24-hour/.test(noClock.text), `status ${noClock.status}`);
+
+    const moved = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "update-event",
+      eventId: created[0],
+      title: `${holidayTitle} (moved)`,
+      category: "HOLIDAY",
+      allDay: true,
+      startDate: dayAfter(5),
+      endDate: dayAfter(6),
+      description: "Two days this year.",
+    });
+    check(
+      "an event can be changed, and the reply says exactly what moved",
+      moved.status === 200 && /title/.test(String(moved.body.message ?? "")) && /dates/.test(String(moved.body.message ?? "")) && /details/.test(String(moved.body.message ?? "")),
+      String(moved.body.message ?? moved.text).slice(0, 180),
+    );
+    const afterMove = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
+    const movedRow = (afterMove.events ?? []).find((row) => row.title === `${holidayTitle} (moved)`) ?? {};
+    check(
+      "the change is what is now listed, and the days closed follow it",
+      movedRow.endDate === dayAfter(6) &&
+        movedRow.dayCount === 2 &&
+        ((afterMove.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(dayAfter(6)) &&
+        // Counted from the state just before the move, which already held the break run.
+        afterMove.counts.closureDaysInActiveTerm === breakListed.counts.closureDaysInActiveTerm + 1,
+      `${afterMove.counts.closureDaysInActiveTerm} day(s) closed`,
+    );
+
+    const unchanged = await send(head.cookies, "POST", "/api/school/calendar", {
+      action: "update-event",
+      eventId: created[0],
+      title: `${holidayTitle} (moved)`,
+      category: "HOLIDAY",
+      allDay: true,
+      startDate: dayAfter(5),
+      endDate: dayAfter(6),
+      description: "Two days this year.",
+    });
+    check(
+      "a form submitted unchanged is refused rather than logged as a change",
+      unchanged.status === 409 && /nothing to save/i.test(unchanged.text),
+      `status ${unchanged.status}`,
+    );
+
+    const crossOriginCalendar = await fetch(`${BASE}/api/school/calendar`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: head.cookies.header(), origin: "https://evil.example" },
+      body: JSON.stringify({ action: "delete-event", eventId: created[0] }),
+    });
+    check("a calendar change from another origin is refused", crossOriginCalendar.status === 403, `status ${crossOriginCalendar.status}`);
+
+    const calendarCsv = await get(head.cookies, "/api/school/calendar/export");
+    check(
+      "the calendar downloads as CSV",
+      calendarCsv.status === 200 && /text\/csv/.test(calendarCsv.headers.get("content-type") ?? "") && /attachment; filename="schooldesk-calendar-/.test(calendarCsv.headers.get("content-disposition") ?? ""),
+      `status ${calendarCsv.status}`,
+    );
+    check(
+      "the file holds the same events the screen lists, with the term each one falls in",
+      calendarCsv.text.includes(`${holidayTitle} (moved)`) && calendarCsv.text.includes(breakTitle) && calendarCsv.text.includes('"Public holiday"') && /Michaelmas/.test(calendarCsv.text),
+    );
+    check(
+      "the file says it sends nothing to anybody",
+      calendarCsv.text.includes("SchoolDesk does not send SMS, WhatsApp, or email"),
+    );
+    const narrowCsv = await get(head.cookies, `/api/school/calendar/export?category=MEETING&from=${dayAfter(6)}&to=${dayAfter(6)}`);
+    check(
+      "the download honours the filter, so the office gets the file it asked for",
+      narrowCsv.status === 200 && narrowCsv.text.includes(meetingTitle) && !narrowCsv.text.includes(breakTitle),
+      `status ${narrowCsv.status}`,
+    );
+
+    const removed = [];
+    for (const eventId of created) {
+      const removal = await send(head.cookies, "POST", "/api/school/calendar", { action: "delete-event", eventId });
+      removed.push(removal.status === 200);
+    }
+    check("everything this check added can be taken off again", removed.length === 3 && removed.every(Boolean), removed.join(","));
+    const emptied = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
+    check(
+      "the calendar is left as it was found, with the school's own year still on it",
+      !(emptied.events ?? []).some((row) => String(row.title).includes("Smoke")) &&
+        emptied.counts.inWindow === baselineCount &&
+        (emptied.events ?? []).some((row) => row.title === "Farmers' Day"),
+      `${baselineCount} → ${emptied.counts.inWindow} event(s)`,
+    );
+    check(
+      "an event that is not there is refused rather than reported as removed",
+      (await send(head.cookies, "POST", "/api/school/calendar", { action: "delete-event", eventId: created[0] })).status === 404,
+    );
+
+    const calendarLog = await get(head.cookies, "/api/school/activity/export");
+    check(
+      "every calendar change reached the audit log",
+      ["Calendar event added", "Calendar event changed", "Calendar event removed", "School calendar downloaded"].every((label) => calendarLog.text.includes(label)),
+      `${rowsIn(calendarLog.text)} rows`,
+    );
+    check(
+      "the removal is recorded with the dates it carried, so a date that disappeared still has a trace",
+      // The log renders a date the way the screen does — "13 Dec 2026" — not as a key.
+      calendarLog.text.includes(`${holidayTitle} (moved)`) &&
+        calendarLog.text.includes("13 Dec 2026") &&
+        calendarLog.text.includes(meetingTitle) &&
+        calendarLog.text.includes("15:00"),
+    );
+    check(
+      "the activity screen shows what the download shows",
+      (await get(head.cookies, "/dashboard/activity")).text.includes("Calendar event added"),
     );
   }
 

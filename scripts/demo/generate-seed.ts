@@ -250,6 +250,57 @@ const DISCOUNTS: Partial<Record<PupilIndex, [number, string]>> = {
 const REVERSED_PUPIL: PupilIndex = 2;
 const REVERSED_RECEIPT_POSITION = 9;
 
+/**
+ * A school year's calendar: the holidays that close the school, the exam weeks, the staff
+ * days, the meetings, one class's excursion and a sports day.
+ *
+ * Where a Ghanaian observance falls on a fixed day it is on that day — Farmers' Day is the
+ * first Friday of December, Africa Day is 25 May, Independence Day is 6 March — and where
+ * it is the school's own choice (a mid-term break, a speech day) the date is a plausible
+ * one inside the term it belongs to. Eid dates move with the moon and the details say so,
+ * because a calendar that states a moving date as a fact is a calendar the office has to
+ * correct every year.
+ *
+ * One event deliberately falls in the Christmas vacation, inside no term at all: a real
+ * calendar reaches that state, and the screen has to say *outside any term on record*
+ * rather than quietly label it with the term on either side.
+ */
+type CalendarSeedEvent = {
+  title: string;
+  category: "HOLIDAY" | "EXAM" | "MEETING" | "INSET" | "SPORTS" | "OTHER";
+  /** `YYYY-MM-DD`: the whole first day when `allDay`, otherwise the day a clock time falls on. */
+  startsOn: string;
+  /** `YYYY-MM-DD`, inclusive of the last day. Null for a single day. */
+  endsOn: string | null;
+  /** 24-hour clock, only for an event that is not a whole day. */
+  startTime?: string;
+  endTime?: string;
+  /** One register rather than the whole school. */
+  classIndex?: ClassIndex;
+  details: string | null;
+  createdAt: string;
+};
+
+const CALENDAR: CalendarSeedEvent[] = [
+  { title: "Kwame Nkrumah Memorial Day", category: "HOLIDAY", startsOn: "2026-09-21", endsOn: null, details: "School closed. The founder's day assembly is held on the Friday before.", createdAt: "2026-08-19 09:15:00" },
+  { title: "Staff inset day", category: "INSET", startsOn: "2026-10-05", endsOn: null, details: "Pupils off, staff in: marking, moderation, and the new attendance register.", createdAt: "2026-08-19 09:20:00" },
+  { title: "Mid-term break", category: "HOLIDAY", startsOn: "2026-10-19", endsOn: "2026-10-23", details: "School closed. Boarders travel home on the Friday of the week before.", createdAt: "2026-08-19 09:22:00" },
+  { title: "PTA meeting", category: "MEETING", startsOn: "2026-11-13", endsOn: null, startTime: "15:00", endTime: "17:00", details: "Second meeting of the term. Agenda: the assembly-hall roof and the Basic 4 levy.", createdAt: "2026-09-30 11:05:00" },
+  { title: "Basic 3 excursion to Aburi Gardens", category: "OTHER", startsOn: "2026-11-20", endsOn: null, classIndex: 1, details: "Basic 3 only. The register is marked at the gate before the bus leaves, and two teachers go with the class.", createdAt: "2026-10-12 08:40:00" },
+  { title: "Inter-houses sports day", category: "SPORTS", startsOn: "2026-11-27", endsOn: null, details: "Akosua, Nkrumah, Boateng and Prempeh houses. Lessons do not run; the register is marked on the field.", createdAt: "2026-10-12 08:45:00" },
+  { title: "Farmers' Day", category: "HOLIDAY", startsOn: "2026-12-04", endsOn: null, details: "School closed. The first Friday in December.", createdAt: "2026-08-19 09:25:00" },
+  { title: "Mock examinations", category: "EXAM", startsOn: "2026-12-07", endsOn: "2026-12-11", details: "Basic 3 to Basic 6. The timetable is on the board outside the examination office.", createdAt: "2026-10-20 14:10:00" },
+  { title: "Speech and prize-giving day", category: "MEETING", startsOn: "2026-12-17", endsOn: null, startTime: "09:00", endTime: "12:00", details: "Parents welcome; the hall seats two hundred. The last day of term is Friday 18 December.", createdAt: "2026-10-20 14:15:00" },
+  { title: "Staff return for the Lent term", category: "INSET", startsOn: "2027-01-07", endsOn: null, details: "Outside term time. The Lent term opens on 12 January; staff come in on the 7th to set registers and hand over marks.", createdAt: "2026-11-30 09:00:00" },
+  { title: "Lent mid-term break", category: "HOLIDAY", startsOn: "2027-02-15", endsOn: "2027-02-19", details: "School closed.", createdAt: "2026-11-30 09:05:00" },
+  { title: "Independence Day observance", category: "HOLIDAY", startsOn: "2027-03-05", endsOn: null, details: "School closed. The 6th falls on a Saturday this year, so the march past is on the Friday.", createdAt: "2026-11-30 09:10:00" },
+  { title: "Eid al-Fitr", category: "HOLIDAY", startsOn: "2027-03-09", endsOn: null, details: "School closed. The date moves with the moon; the office confirms it in the week before.", createdAt: "2026-11-30 09:12:00" },
+  { title: "Lent examinations", category: "EXAM", startsOn: "2027-03-22", endsOn: "2027-03-26", details: "End-of-term examinations for every class. The term ends on 2 April.", createdAt: "2026-11-30 09:15:00" },
+  { title: "Eid al-Adha", category: "HOLIDAY", startsOn: "2027-05-17", endsOn: null, details: "School closed. The date moves with the moon; the office confirms it in the week before.", createdAt: "2026-12-01 10:00:00" },
+  { title: "Africa Day", category: "HOLIDAY", startsOn: "2027-05-25", endsOn: null, details: "School closed. The cultural day is held on the Friday before.", createdAt: "2026-12-01 10:05:00" },
+  { title: "Whitsun speech day", category: "MEETING", startsOn: "2027-07-16", endsOn: null, startTime: "09:00", endTime: "12:00", details: "The last week of the academic year. Reports and report cards go home with pupils on the 30th.", createdAt: "2026-12-01 10:10:00" },
+];
+
 const SCHOOL = id(1);
 const SETTINGS = id(2);
 const ACADEMIC_YEAR = id(3);
@@ -265,6 +316,8 @@ const STAFF_MEMBERSHIPS = { head: id(71), teacher: id(72), bursar: id(73) };
 const pupilId = (index: PupilIndex) => id(100 + index);
 const enrollmentId = (index: PupilIndex) => id(1000 + index);
 const invoiceId = (index: PupilIndex) => id(1500 + index);
+/** A block of its own, away from the pupils' and the invoices' thousands. */
+const calendarEventId = (index: number) => id(5000 + index);
 
 type Contact = {
   pupil: Pupil;
@@ -415,6 +468,7 @@ export type DemoSeedExpectations = {
   terms: number;
   classes: number;
   subjects: number;
+  calendarEvents: number;
   billed: string;
   waived: string;
   collected: string;
@@ -778,6 +832,33 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
     `-- ${MARKED_DAYS[2]}.`,
     attendanceStatement,
     ``,
+    `-- Calendar -------------------------------------------------------------------`,
+    ``,
+    `-- ${CALENDAR.length} events across the three terms, plus one in the Christmas vacation that`,
+    `-- belongs to no term at all. Seven whole-school holidays fall inside the running`,
+    `-- Michaelmas term, which is the number the calendar screen reports as the days no`,
+    `-- register is expected, and the excursion is the one event that belongs to a register`,
+    `-- rather than to the school.`,
+    insert(`"CalendarEvent"`, [
+      "id", "schoolId", "title", "description", "category", "allDay",
+      "startsAt", "endsAt", "classId", "createdAt",
+    ], CALENDAR.map((event, index) => {
+      // A whole day is stored at midnight with no clock time in it; a timed event stores
+      // the hour it really starts, and no end at all when the school never said one. An
+      // event with no start time is a whole day — that is the only way the seed says it.
+      const allDay = !event.startTime;
+      const startsAt = ts(`${event.startsOn} ${allDay ? "00:00:00" : event.startTime}`);
+      const endsAt = event.endsOn
+        ? ts(`${event.endsOn} ${allDay ? "00:00:00" : (event.endTime ?? "00:00:00")}`)
+        : allDay || !event.endTime
+          ? "NULL"
+          : ts(`${event.startsOn} ${event.endTime}`);
+      return `  (${lit(calendarEventId(index + 1))}, ${lit(SCHOOL)}, ${lit(event.title)}, ${lit(event.details)},`
+        + ` ${enumLit(event.category, "CalendarCategory")}, ${allDay ? "true" : "false"},`
+        + ` ${startsAt}, ${endsAt},`
+        + ` ${event.classIndex ? lit(CLASSES[event.classIndex - 1]) : "NULL"}, ${ts(event.createdAt)})`;
+    })),
+    ``,
     `-- Self-check. The invoice CHECK constraints already tie status to amount, so`,
     `-- this only has to cover allocations, which no constraint does.`,
     `DO $assert$ BEGIN`,
@@ -836,6 +917,7 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
       terms: TERMS.length,
       classes: CLASSES.length,
       subjects: SUBJECTS.length,
+      calendarEvents: CALENDAR.length,
       billed: totals.billed.toFixed(2),
       waived: totals.waived.toFixed(2),
       collected: totals.collected.toFixed(2),

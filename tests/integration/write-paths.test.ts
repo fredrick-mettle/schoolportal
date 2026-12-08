@@ -118,6 +118,8 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
   let importTemplateRoute: typeof import("@/app/api/school/imports/template/route");
   let importJobRoute: typeof import("@/app/api/school/imports/[jobId]/route");
   let staffRoute: typeof import("@/app/api/school/staff/route");
+  let calendarRoute: typeof import("@/app/api/school/calendar/route");
+  let calendarExportRoute: typeof import("@/app/api/school/calendar/export/route");
 
   /** Ids discovered as the workspace is built, shared by the steps below in order. */
   const school: Json = {};
@@ -170,6 +172,8 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
     importTemplateRoute = await import("@/app/api/school/imports/template/route");
     importJobRoute = await import("@/app/api/school/imports/[jobId]/route");
     staffRoute = await import("@/app/api/school/staff/route");
+    calendarRoute = await import("@/app/api/school/calendar/route");
+    calendarExportRoute = await import("@/app/api/school/calendar/export/route");
   }, 240_000);
 
   /**
@@ -180,17 +184,25 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
     signInAs(school.id ? adminContext() : null);
   });
 
+  /**
+   * Closing PGlite is not instant: the server drains its sockets and then tears down an
+   * in-process database. Ten seconds — vitest's default for a hook — is enough on an idle
+   * machine and not enough when another PGlite server is running alongside this one, which
+   * is the normal state of a sandbox that also serves the app. The teardown is given the
+   * same allowance the setup already has, so a slow close is reported as slow rather than
+   * as a failure of tests that all passed.
+   */
   afterAll(async () => {
     await adminPrisma?.$disconnect();
     await database?.close();
-  });
+  }, 240_000);
 
   it("applies every migration to a clean PostgreSQL server", () => {
     expect(database.migrations.length).toBeGreaterThanOrEqual(10);
     // Filename order is what `migrate deploy` uses, so a migration named out of
     // sequence would apply in the wrong order here too.
     expect(database.migrations).toEqual([...database.migrations].sort());
-    expect(database.migrations[database.migrations.length - 1]).toContain("phase18");
+    expect(database.migrations[database.migrations.length - 1]).toContain("phase19");
   });
 
   it("records that row-level security cannot fire in this harness", async () => {
@@ -2695,6 +2707,563 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
 
       const reassignment = entries.find((entry) => entry.action === "TEACHER_ASSIGNMENT_REASSIGNED");
       expect(JSON.stringify(reassignment?.details ?? {})).toMatch(/Ama Second/);
+    });
+  });
+
+  describe("school calendar", () => {
+    /**
+     * Ids this block acts on, read from the database rather than remembered: earlier
+     * blocks built the school, its class and its running term, and a fixture captured in
+     * one block goes stale the moment somebody reorders the suite.
+     */
+    async function eventsIn(schoolId = String(school.id)) {
+      return inSchool(schoolId, (tx) =>
+        tx.calendarEvent.findMany({ where: { schoolId }, orderBy: [{ startsAt: "asc" }, { title: "asc" }] }),
+      );
+    }
+
+    async function auditFor(action: string) {
+      return inSchool(String(school.id), (tx) =>
+        tx.schoolAuditLog.findMany({ where: { schoolId: String(school.id), action }, orderBy: { createdAt: "desc" } }),
+      );
+    }
+
+    /** The closure days the running term reports, so a test says what it means. */
+    async function closureDaysListed() {
+      const listed = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expectStatus(listed, 200);
+      const running = (listed.body.terms as Json[]).find((term) => term.isActive === true);
+      expect(running, "the setup block activates a term that is still running").toBeTruthy();
+      return { listed, closureDays: running?.closureDays as string[], counts: listed.body.counts as Json };
+    }
+
+    it("shows a school with nothing on its calendar yet, and says who may fill it in", async () => {
+      const asLeader = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expectStatus(asLeader, 200);
+      expect(asLeader.body.canManage).toBe(true);
+      expect(asLeader.body.events).toEqual([]);
+      expect(asLeader.body.months).toEqual([]);
+      expect(asLeader.body.nextUp).toEqual([]);
+      expect(asLeader.body.counts).toMatchObject({ inWindow: 0, upcoming: 0, holidaysAhead: 0, closureDaysInActiveTerm: 0 });
+      // The screen offers a window rather than the whole table: a month behind today, a
+      // year ahead.
+      expect(asLeader.body.range).toMatchObject({ from: expect.any(String), to: expect.any(String) });
+      expect((asLeader.body.categories as Json[]).map((row) => row.value)).toContain("HOLIDAY");
+      expect((asLeader.body.classes as Json[]).map((row) => row.name)).toContain("Basic 3 A");
+      // The running term is read from School setup, so an event can be labelled with it
+      // and the days marked closed can be counted against it.
+      expect(asLeader.body.activeTerm).toBeTruthy();
+      const running = (asLeader.body.terms as Json[]).filter((term) => term.isActive === true);
+      expect(running).toHaveLength(1);
+      expect(String((asLeader.body.activeTerm as Json).name)).toBe(String(running[0]?.name));
+
+      signInAs(teacherContext());
+      const asTeacher = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expectStatus(asTeacher, 200);
+      expect(asTeacher.body.canManage).toBe(false);
+
+      // A guardian is reached through the pupil's record and never through this page.
+      signInAs(memberContext(school, ["PARENT"]));
+      const asParent = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expectStatus(asParent, 403);
+      expect(String(asParent.body.error)).toMatch(/this school's staff/i);
+      signInAs(adminContext());
+    });
+
+    it("adds a public holiday the school closes for, and counts the day inside the running term", async () => {
+      const created = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event",
+        title: "Farmers' Day",
+        category: "HOLIDAY",
+        allDay: true,
+        startDate: dayKey(5),
+        description: "School closed. No register expected.",
+      }));
+      expectStatus(created, 201);
+      expect(String(created.body.eventId)).toMatch(/^[0-9a-f-]{36}$/);
+      expect(String(created.body.message)).toMatch(/Farmers' Day/);
+      expect(String(created.body.message)).toMatch(/whole school/i);
+
+      const rows = await eventsIn();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ title: "Farmers' Day", category: "HOLIDAY", allDay: true, classId: null });
+      // A whole day is stored at midnight with no invented clock time, and a single day
+      // has no end: the screen reads both from those two facts.
+      expect(rows[0]?.startsAt.toISOString()).toBe(`${dayKey(5)}T00:00:00.000Z`);
+      expect(rows[0]?.endsAt).toBe(null);
+      expect(rows[0]?.description).toBe("School closed. No register expected.");
+
+      const listed = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expectStatus(listed, 200);
+      const event = (listed.body.events as Json[])[0];
+      expect(event).toMatchObject({
+        title: "Farmers' Day",
+        category: "HOLIDAY",
+        categoryLabel: "Public holiday",
+        allDay: true,
+        startDate: dayKey(5),
+        endDate: null,
+        startTime: null,
+        endTime: null,
+        dayCount: 1,
+        audienceLabel: "Whole school",
+        classId: null,
+        isUpcoming: true,
+        isPast: false,
+      });
+      expect(String(event?.datesLabel)).toMatch(/^\w{3}, \d{2} \w{3} \d{4}$/);
+      // Labelled with the term that contains it, which is the answer to "is this in term
+      // time or in the vacation".
+      expect(String(event?.termName)).toBe(String((listed.body.activeTerm as Json).name));
+      expect(String(event?.academicYearName)).toBe("2026/2027");
+      expect(listed.body.counts).toMatchObject({ inWindow: 1, upcoming: 1, holidaysAhead: 1, closureDaysInActiveTerm: 1 });
+      expect(listed.body.months).toHaveLength(1);
+      expect((listed.body.nextUp as Json[]).map((row) => row.title)).toEqual(["Farmers' Day"]);
+
+      const { closureDays } = await closureDaysListed();
+      expect(closureDays).toEqual([dayKey(5)]);
+
+      const entries = await auditFor("CALENDAR_EVENT_CREATED");
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.entityId).toBe(rows[0]?.id);
+      expect(entries[0]?.entityType).toBe("CalendarEvent");
+      expect(entries[0]?.actorUserId).toBe(String(school.userId));
+      expect(JSON.stringify(entries[0]?.details)).toMatch(/Farmers' Day/);
+    });
+
+    it("adds a run of days and counts every one of them", async () => {
+      const created = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event",
+        title: "Mid-term break",
+        category: "HOLIDAY",
+        allDay: true,
+        startDate: dayKey(10),
+        endDate: dayKey(12),
+      }));
+      expectStatus(created, 201);
+
+      const listed = await call(calendarRoute.GET, get("/api/school/calendar"));
+      const event = (listed.body.events as Json[]).find((row) => row.title === "Mid-term break");
+      // The last day is included: a break from Monday to Wednesday is three days off, and
+      // a register is not expected on the Wednesday.
+      expect(event).toMatchObject({ startDate: dayKey(10), endDate: dayKey(12), dayCount: 3, allDay: true });
+      expect(String(event?.datesLabel)).toMatch(/\(3 days\)/);
+
+      const { closureDays, counts } = await closureDaysListed();
+      expect(closureDays).toEqual([dayKey(5), dayKey(10), dayKey(11), dayKey(12)]);
+      expect(counts.closureDaysInActiveTerm).toBe(4);
+    });
+
+    it("counts a day two holidays cover only once", async () => {
+      const created = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event",
+        title: "Eid al-Fitr",
+        category: "HOLIDAY",
+        allDay: true,
+        startDate: dayKey(11),
+        endDate: dayKey(13),
+      }));
+      expectStatus(created, 201);
+
+      const { closureDays, counts } = await closureDaysListed();
+      // Overlapping holidays are still one day off each, not seven.
+      expect(closureDays).toEqual([dayKey(5), dayKey(10), dayKey(11), dayKey(12), dayKey(13)]);
+      expect(counts.closureDaysInActiveTerm).toBe(5);
+      expect(counts.inWindow).toBe(3);
+    });
+
+    it("adds a class meeting with a clock time, and does not count it as a day closed", async () => {
+      const created = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event",
+        title: "Basic 3 parents' meeting",
+        category: "MEETING",
+        allDay: false,
+        startDate: dayKey(6),
+        startTime: "15:00",
+        endTime: "17:00",
+        classId: school.classId,
+        description: "In the assembly hall.",
+      }));
+      expectStatus(created, 201);
+      expect(String(created.body.message)).toMatch(/Basic 3 A/);
+
+      const listed = await call(calendarRoute.GET, get("/api/school/calendar"));
+      const event = (listed.body.events as Json[]).find((row) => row.title === "Basic 3 parents' meeting");
+      expect(event).toMatchObject({
+        allDay: false,
+        startTime: "15:00",
+        endTime: "17:00",
+        endDate: dayKey(6),
+        classId: school.classId,
+        className: "Basic 3 A",
+        classStream: "",
+        audienceLabel: "Basic 3 A",
+        category: "MEETING",
+        categoryLabel: "Meeting",
+      });
+      expect(String(event?.datesLabel)).toMatch(/15:00 – 17:00/);
+
+      // A meeting closes nothing, and one class's business is not the school's.
+      const { closureDays, counts } = await closureDaysListed();
+      expect(closureDays).toEqual([dayKey(5), dayKey(10), dayKey(11), dayKey(12), dayKey(13)]);
+      expect(counts.closureDaysInActiveTerm).toBe(5);
+
+      const onlyThatClass = await call(calendarRoute.GET, get(`/api/school/calendar?classId=${school.classId}`));
+      expectStatus(onlyThatClass, 200);
+      expect((onlyThatClass.body.events as Json[]).map((row) => row.title)).toEqual(["Basic 3 parents' meeting"]);
+
+      const wholeSchoolOnly = await call(calendarRoute.GET, get("/api/school/calendar?classId=whole-school"));
+      expectStatus(wholeSchoolOnly, 200);
+      const titles = (wholeSchoolOnly.body.events as Json[]).map((row) => row.title);
+      expect(titles).toContain("Farmers' Day");
+      expect(titles).not.toContain("Basic 3 parents' meeting");
+      expect((wholeSchoolOnly.body.events as Json[]).every((row) => row.classId === null)).toBe(true);
+
+      expectStatus(await call(calendarRoute.GET, get("/api/school/calendar?classId=bogus")), 400);
+      // A class id from nowhere is not an error: it is a window with nothing in it, which
+      // is a different answer from another school's events leaking through.
+      const nobody = await call(calendarRoute.GET, get(`/api/school/calendar?classId=${randomUUID()}`));
+      expectStatus(nobody, 200);
+      expect(nobody.body.events).toEqual([]);
+    });
+
+    it("narrows to one kind of day, and refuses a kind this calendar does not hold", async () => {
+      const holidays = await call(calendarRoute.GET, get("/api/school/calendar?category=HOLIDAY"));
+      expectStatus(holidays, 200);
+      const titles = (holidays.body.events as Json[]).map((row) => row.title);
+      expect(titles).toEqual(["Farmers' Day", "Mid-term break", "Eid al-Fitr"]);
+      expect((holidays.body.events as Json[]).every((row) => row.category === "HOLIDAY")).toBe(true);
+      expect((holidays.body.counts as Json).inWindow).toBe(3);
+
+      expectStatus(await call(calendarRoute.GET, get("/api/school/calendar?category=PARTY")), 400);
+      expectStatus(await call(calendarRoute.GET, get("/api/school/calendar?from=not-a-date")), 400);
+      expectStatus(await call(calendarRoute.GET, get("/api/school/calendar?to=yesterday")), 400);
+      // A window years out is not an error either, just a window with nothing in it.
+      const farOut = await call(calendarRoute.GET, get(`/api/school/calendar?from=${dayKey(2000)}&to=${dayKey(2010)}`));
+      expectStatus(farOut, 200);
+      expect(farOut.body.events).toEqual([]);
+    });
+
+    it("reads the window it is asked for, including an event that only partly falls in it", async () => {
+      const narrow = await call(calendarRoute.GET, get(`/api/school/calendar?from=${dayKey(11)}&to=${dayKey(20)}`));
+      expectStatus(narrow, 200);
+      expect(narrow.body.range).toEqual({ from: dayKey(11), to: dayKey(20) });
+      const titles = (narrow.body.events as Json[]).map((row) => row.title);
+      // Mid-term break starts before the window and ends inside it: a calendar that
+      // dropped it would be a list of anniversaries rather than a calendar.
+      expect(titles).toContain("Mid-term break");
+      expect(titles).toContain("Eid al-Fitr");
+      expect(titles).not.toContain("Farmers' Day");
+      expect(titles).not.toContain("Basic 3 parents' meeting");
+      expect((narrow.body.months as Json[]).flatMap((month) => (month.events as Json[]).map((row) => String(row.title)))).toEqual(titles);
+    });
+
+    it("refuses an event that cannot be a day anybody means", async () => {
+      const tooLong = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "The whole year", category: "HOLIDAY", allDay: true, startDate: dayKey(1), endDate: dayKey(400),
+      }));
+      expectStatus(tooLong, 400);
+      expect(String(tooLong.body.error)).toMatch(/may not span more than 120 days/);
+
+      const backwards = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Backwards week", category: "HOLIDAY", allDay: true, startDate: dayKey(9), endDate: dayKey(8),
+      }));
+      expectStatus(backwards, 400);
+      expect(String(backwards.body.error)).toMatch(/cannot be before the first/);
+
+      const noClock = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Assembly", category: "MEETING", allDay: false, startDate: dayKey(7),
+      }));
+      expectStatus(noClock, 400);
+      expect(String(noClock.body.error)).toMatch(/24-hour/);
+
+      const endsFirst = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Assembly", category: "MEETING", allDay: false, startDate: dayKey(7), startTime: "15:00", endTime: "14:30",
+      }));
+      expectStatus(endsFirst, 400);
+      expect(String(endsFirst.body.error)).toMatch(/cannot end before it starts/);
+
+      const notADay = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Impossible day", category: "HOLIDAY", allDay: true, startDate: "2027-02-30",
+      }));
+      expectStatus(notADay, 400);
+
+      const blank = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "   ", category: "HOLIDAY", allDay: true, startDate: dayKey(7),
+      }));
+      expectStatus(blank, 400);
+      expect(String(blank.body.error)).toMatch(/title/i);
+
+      const tooMuch = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Long note", category: "OTHER", allDay: true, startDate: dayKey(7), description: "x".repeat(601),
+      }));
+      expectStatus(tooMuch, 400);
+      expect(String(tooMuch.body.error)).toMatch(/under 600 characters/);
+
+      const unknownKind = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Party", category: "PARTY", allDay: true, startDate: dayKey(7),
+      }));
+      expectStatus(unknownKind, 400);
+      expect(String(unknownKind.body.error)).toMatch(/kind of day/i);
+
+      // None of them wrote a row.
+      expect(await eventsIn()).toHaveLength(4);
+    });
+
+    it("refuses the same event twice on the same day, and names the one already there", async () => {
+      const again = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "farmers' day", category: "OTHER", allDay: true, startDate: dayKey(5),
+      }));
+      expectStatus(again, 409);
+      expect(String(again.body.error)).toMatch(/Farmers' Day/);
+      expect(String(again.body.error)).toMatch(/already on the calendar/);
+      expect(await eventsIn()).toHaveLength(4);
+      expect(await auditFor("CALENDAR_EVENT_CREATED")).toHaveLength(4);
+    });
+
+    it("refuses a teacher's attempt to change the calendar, and leaves it as it was", async () => {
+      signInAs(teacherContext());
+      const refused = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Extra preparation day", category: "INSET", allDay: true, startDate: dayKey(20),
+      }));
+      expectStatus(refused, 403);
+      expect(String(refused.body.error)).toMatch(/administrator or headteacher/i);
+      expect(await eventsIn()).toHaveLength(4);
+      // Reading it is the point of the page for a teacher, so that still works.
+      const readable = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expectStatus(readable, 200);
+      expect(readable.body.canManage).toBe(false);
+      expectStatus(await call(calendarExportRoute.GET, get("/api/school/calendar/export")), 200);
+      signInAs(adminContext());
+    });
+
+    it("keeps one school's calendar out of another's", async () => {
+      signInAs(otherAdminContext());
+      const theirs = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Their speech day", category: "OTHER", allDay: true, startDate: dayKey(5),
+      }));
+      expectStatus(theirs, 201);
+      const theirEventId = String(theirs.body.eventId);
+
+      signInAs(adminContext());
+      const listed = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expect((listed.body.events as Json[]).map((row) => row.title)).not.toContain("Their speech day");
+      expect((listed.body.counts as Json).inWindow).toBe(4);
+
+      // Holding the id is not holding the event: both changes are refused as missing
+      // rather than as forbidden, so the answer does not confirm what another school has.
+      const change = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "update-event", eventId: theirEventId, title: "Taken over", category: "OTHER", allDay: true, startDate: dayKey(5),
+      }));
+      expectStatus(change, 404);
+      expect(String(change.body.error)).toMatch(/not on this school's calendar/);
+      const remove = await call(calendarRoute.POST, post("/api/school/calendar", { action: "delete-event", eventId: theirEventId }));
+      expectStatus(remove, 404);
+
+      const theirsNow = await eventsIn(String(otherSchool.id));
+      expect(theirsNow).toHaveLength(1);
+      expect(theirsNow[0]?.title).toBe("Their speech day");
+
+      // Nor can this school's event be pointed at a class that belongs to somebody else.
+      const foreignClass = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Whose class", category: "OTHER", allDay: true, startDate: dayKey(21), classId: randomUUID(),
+      }));
+      expectStatus(foreignClass, 404);
+      expect(String(foreignClass.body.error)).toMatch(/class from this school/i);
+    });
+
+    it("changes an event and says exactly what moved", async () => {
+      const farmers = (await eventsIn()).find((row) => row.title === "Farmers' Day");
+      expect(farmers, "the first holiday this block added").toBeTruthy();
+
+      const changed = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "update-event",
+        eventId: farmers?.id,
+        title: "Farmers' Day observance",
+        category: "HOLIDAY",
+        allDay: true,
+        startDate: dayKey(5),
+        endDate: dayKey(6),
+        description: "Two days this year.",
+      }));
+      expectStatus(changed, 200);
+      expect(String(changed.body.message)).toMatch(/title “Farmers' Day” → “Farmers' Day observance”/);
+      expect(String(changed.body.message)).toMatch(/details/);
+      expect(String(changed.body.message)).toMatch(/dates/);
+
+      const updated = (await eventsIn()).find((row) => row.id === farmers?.id);
+      expect(updated?.title).toBe("Farmers' Day observance");
+      expect(updated?.description).toBe("Two days this year.");
+      expect(updated?.endsAt?.toISOString()).toBe(`${dayKey(6)}T00:00:00.000Z`);
+
+      // The closure count follows the edit rather than the row that was there before it.
+      const { closureDays, counts } = await closureDaysListed();
+      expect(closureDays).toEqual([dayKey(5), dayKey(6), dayKey(10), dayKey(11), dayKey(12), dayKey(13)]);
+      expect(counts.closureDaysInActiveTerm).toBe(6);
+
+      const entries = await auditFor("CALENDAR_EVENT_UPDATED");
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.entityId).toBe(farmers?.id);
+      const details = JSON.stringify(entries[0]?.details);
+      expect(details).toMatch(/Farmers' Day observance/);
+      expect(details).toMatch(/changes/);
+      // The date it used to be is recorded too: that is the half of the story a headteacher
+      // is asked about in March.
+      expect(details).toMatch(/previousDates/);
+    });
+
+    it("refuses an edit that changes nothing", async () => {
+      const eid = (await eventsIn()).find((row) => row.title === "Eid al-Fitr");
+      const same = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "update-event",
+        eventId: eid?.id,
+        title: "Eid al-Fitr",
+        category: "HOLIDAY",
+        allDay: true,
+        startDate: dayKey(11),
+        endDate: dayKey(13),
+      }));
+      expectStatus(same, 409);
+      expect(String(same.body.error)).toMatch(/nothing to save/i);
+      expect(await auditFor("CALENDAR_EVENT_UPDATED")).toHaveLength(1);
+    });
+
+    it("refuses to move an event onto a day that already holds it", async () => {
+      const eid = (await eventsIn()).find((row) => row.title === "Eid al-Fitr");
+      const clash = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "update-event",
+        eventId: eid?.id,
+        title: "Mid-term break",
+        category: "HOLIDAY",
+        allDay: true,
+        startDate: dayKey(10),
+        endDate: dayKey(12),
+      }));
+      expectStatus(clash, 409);
+      expect(String(clash.body.error)).toMatch(/already on the calendar/);
+      expect(String(clash.body.error)).toMatch(/Mid-term break/);
+      // Eid al-Fitr is still where it was.
+      expect((await eventsIn()).find((row) => row.title === "Eid al-Fitr")?.startsAt.toISOString()).toBe(`${dayKey(11)}T00:00:00.000Z`);
+    });
+
+    it("refuses to point an event at a class that no longer runs", async () => {
+      const archived = await inSchool(String(school.id), async (tx) => {
+        const created = await tx.schoolClass.create({
+          data: { schoolId: String(school.id), name: "Basic 9", level: 9, stream: "B", isActive: false },
+        });
+        return created.id;
+      });
+
+      const refused = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event", title: "Excursion", category: "OTHER", allDay: true, startDate: dayKey(22), classId: archived,
+      }));
+      expectStatus(refused, 409);
+      expect(String(refused.body.error)).toMatch(/archived/i);
+      // And it is not offered as an audience on the screen either.
+      const listed = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expect((listed.body.classes as Json[]).map((row) => row.name)).not.toContain("Basic 9");
+    });
+
+    it("takes an event off the calendar and records what it said", async () => {
+      const meeting = (await eventsIn()).find((row) => row.title === "Basic 3 parents' meeting");
+      expect(meeting, "the class meeting this block added").toBeTruthy();
+
+      const removed = await call(calendarRoute.POST, post("/api/school/calendar", { action: "delete-event", eventId: meeting?.id }));
+      expectStatus(removed, 200);
+      expect(String(removed.body.message)).toMatch(/taken off the calendar/);
+      expect((await eventsIn()).map((row) => row.title)).not.toContain("Basic 3 parents' meeting");
+
+      const entries = await auditFor("CALENDAR_EVENT_DELETED");
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.entityId).toBe(meeting?.id);
+      expect(entries[0]?.actorUserId).toBe(String(school.userId));
+      const details = JSON.stringify(entries[0]?.details);
+      // Recorded with the dates and the class it named: a date that disappears from a
+      // calendar still has a trace of having been there and of who took it away.
+      expect(details).toMatch(/Basic 3 parents' meeting/);
+      expect(details).toMatch(/15:00 – 17:00/);
+      expect(details).toMatch(/Basic 3 A/);
+
+      const notThere = await call(calendarRoute.POST, post("/api/school/calendar", { action: "delete-event", eventId: randomUUID() }));
+      expectStatus(notThere, 404);
+      expect(await auditFor("CALENDAR_EVENT_DELETED")).toHaveLength(1);
+    });
+
+
+    it("counts the days a term is closed from the whole calendar, not from the window being read", async () => {
+      // A holiday early in the term, and then a window that starts after it. The count is
+      // a fact about the term, so narrowing the window — or filtering to meetings — must
+      // not make a day the school closed stop counting.
+      const early = await call(calendarRoute.POST, post("/api/school/calendar", {
+        action: "create-event",
+        title: "Founders' Day",
+        category: "HOLIDAY",
+        allDay: true,
+        startDate: dayKey(-25),
+      }));
+      expectStatus(early, 201);
+
+      const wide = await call(calendarRoute.GET, get("/api/school/calendar"));
+      expectStatus(wide, 200);
+      const wideCount = (wide.body.counts as Json).closureDaysInActiveTerm;
+      expect(Number(wideCount)).toBeGreaterThanOrEqual(7);
+
+      const narrow = await call(calendarRoute.GET, get(`/api/school/calendar?from=${dayKey(0)}&to=${dayKey(30)}`));
+      expectStatus(narrow, 200);
+      expect((narrow.body.events as Json[]).some((row) => row.title === "Founders' Day")).toBe(false);
+      expect((narrow.body.counts as Json).closureDaysInActiveTerm).toBe(wideCount);
+
+      const meetings = await call(calendarRoute.GET, get("/api/school/calendar?category=MEETING"));
+      expectStatus(meetings, 200);
+      expect((meetings.body.events as Json[]).every((row) => row.category === "MEETING")).toBe(true);
+      expect((meetings.body.counts as Json).closureDaysInActiveTerm).toBe(wideCount);
+
+      const oneClass = await call(calendarRoute.GET, get(`/api/school/calendar?classId=${school.classId}`));
+      expect((oneClass.body.counts as Json).closureDaysInActiveTerm).toBe(wideCount);
+
+      expectStatus(await call(calendarRoute.POST, post("/api/school/calendar", { action: "delete-event", eventId: (early.body as Json).eventId })), 200);
+    });
+
+    it("downloads the calendar as CSV, with the rows the screen lists", async () => {
+      const response = await calendarExportRoute.GET(get("/api/school/calendar/export"));
+      const csv = await response.text();
+      expect(response.status, `export answered ${response.status}: ${csv.slice(0, 300)}`).toBe(200);
+      expect(response.headers.get("content-type")).toMatch(/text\/csv/);
+      expect(response.headers.get("content-disposition")).toMatch(/attachment; filename="schooldesk-calendar-/);
+      expect(response.headers.get("cache-control")).toMatch(/no-store/);
+      expect(csv).toContain('"Start date","End date","Start time","End time","Days","Event","Kind","Audience","Term","Academic year","Details"');
+      expect(csv).toContain("Farmers' Day observance");
+      expect(csv).toContain('"Public holiday"');
+      // Nothing is sent to anybody from here, and the file says so.
+      expect(csv).toContain("SchoolDesk does not send SMS, WhatsApp, or email");
+
+      const dataRows = csv.split("\r\n").filter((line) => line.startsWith(`"${dayKey(5)}"`) || line.startsWith(`"${dayKey(10)}"`) || line.startsWith(`"${dayKey(11)}"`));
+      expect(dataRows).toHaveLength(3);
+
+      // Two by now: a teacher downloaded one in the read-only check above. Newest first,
+      // so entries[0] is this download and not that one.
+      const entries = await auditFor("CALENDAR_EXPORTED");
+      expect(entries).toHaveLength(2);
+      expect(entries[0]?.entityType).toBe("School");
+      expect(entries[0]?.entityId).toBe(String(school.id));
+      expect(JSON.stringify(entries[0]?.details)).toMatch(/"rowCount":3/);
+    });
+
+    it("exports only the window and filter it was asked for, and refuses a filter it cannot read", async () => {
+      const narrow = await calendarExportRoute.GET(get(`/api/school/calendar/export?category=HOLIDAY&from=${dayKey(10)}&to=${dayKey(13)}`));
+      const csv = await narrow.text();
+      expect(narrow.status, `export answered ${narrow.status}: ${csv.slice(0, 300)}`).toBe(200);
+      expect(csv).toContain("Mid-term break");
+      expect(csv).toContain("Eid al-Fitr");
+      expect(csv).not.toContain("Farmers' Day observance");
+      expect(narrow.headers.get("content-disposition")).toContain(`${dayKey(10)}-to-${dayKey(13)}`);
+
+      expect((await calendarExportRoute.GET(get("/api/school/calendar/export?category=PARTY"))).status).toBe(400);
+      expect((await calendarExportRoute.GET(get("/api/school/calendar/export?from=yesterday"))).status).toBe(400);
+
+      signInAs(memberContext(school, ["PARENT"]));
+      expect((await calendarExportRoute.GET(get("/api/school/calendar/export"))).status).toBe(403);
+      signInAs(adminContext());
     });
   });
 });
