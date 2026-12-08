@@ -776,6 +776,429 @@ async function main() {
     }
   }
 
+  // ── Staff and classes ──────────────────────────────────────────────────────
+  // The directory decides who may sign in, so it is checked from both sides: what
+  // leadership may change, and what a teacher is allowed to read.
+  const staffPage = await get(head.cookies, "/dashboard/staff");
+  check(
+    "the staff and classes screen renders",
+    staffPage.status === 200 && !turnedAway(staffPage, "/unauthorized") && /Staff &amp; classes/.test(staffPage.text),
+    `status ${staffPage.status}`,
+  );
+  check("the sidebar links to it instead of promising it later", /href="\/dashboard\/staff"/.test(overview.text));
+  check(
+    "the screen says what leadership may do with it",
+    /Who works at this school, what they teach/.test(staffPage.text) && /Leadership can make changes/.test(staffPage.text),
+  );
+  check(
+    "the screen counts the people it lists",
+    /Members of staff/.test(staffPage.text) && /Can sign in/.test(staffPage.text) && /Teaching assignments/.test(staffPage.text),
+  );
+  check(
+    "the screen explains a refusal instead of hiding the button",
+    /You cannot change your own account from here/.test(staffPage.text),
+  );
+  check(
+    "the screen sends somebody who wants a new teacher to School setup",
+    /Add a teacher in School setup/.test(staffPage.text) && /href="\/dashboard\/setup"/.test(staffPage.text),
+  );
+
+  const directoryResponse = await get(head.cookies, "/api/school/staff");
+  const directory = JSON.parse(directoryResponse.text);
+  const staffNames = (directory.staff ?? []).map((member) => member.fullName);
+  const selfRow = (directory.staff ?? []).find((member) => member.isSelf) ?? {};
+  check(
+    "the directory answers with the school's staff",
+    directoryResponse.status === 200 && Array.isArray(directory.staff) && directory.counts.staff >= 3,
+    `status ${directoryResponse.status}`,
+  );
+  check(
+    "the directory lists everyone the school employs",
+    ["Mrs Eleanor Addo", "Mr Jonas Cudjoe", "Mrs Gifty Amoah"].every((name) => staffNames.includes(name)),
+    staffNames.join(", "),
+  );
+  check(
+    "a bursar who teaches nothing is still a member of staff",
+    (directory.staff ?? []).some((member) => member.fullName === "Mrs Gifty Amoah" && member.courses.length === 0) &&
+      /Teaches no class in any academic year/.test(staffPage.text),
+  );
+  check(
+    "the directory says what each teacher holds",
+    (directory.staff ?? []).some((member) => member.fullName === "Mr Jonas Cudjoe" && member.courses.length === 3),
+    `${((directory.staff ?? []).find((member) => member.fullName === "Mr Jonas Cudjoe") ?? {}).courses?.length ?? 0} course(s)`,
+  );
+  check(
+    "every course carries the academic year it belongs to",
+    (directory.staff ?? []).every((member) => member.courses.every((course) => Boolean(course.academicYearName))),
+  );
+  check(
+    "the seeded workspace has every course covered, and the screen says so by staying quiet",
+    directory.counts.orphanedCourses === 0 &&
+      directory.counts.classesWithNoTeacher === 0 &&
+      !/Courses that look covered and are not/.test(staffPage.text),
+    `${directory.counts.orphanedCourses} orphaned, ${directory.counts.classesWithNoTeacher} uncovered`,
+  );
+  check("leadership may change what the screen offers to change", directory.canManage === true && directory.showsContactDetails === true);
+  check(
+    "the directory will not offer to change your own account",
+    selfRow.canPause === false && selfRow.canResetPassword === false && /your own account/i.test(String(selfRow.blockedReason ?? "")),
+    String(selfRow.blockedReason ?? "no row for the caller"),
+  );
+
+  if (teacher.session.user?.id) {
+    const teacherStaffPage = await get(teacher.cookies, "/dashboard/staff");
+    check(
+      "a teacher reaches the staff directory",
+      teacherStaffPage.status === 200 && !turnedAway(teacherStaffPage, "/unauthorized"),
+      `status ${teacherStaffPage.status}`,
+    );
+    check(
+      "a teacher is told the directory is read-only rather than shown buttons that fail",
+      /Read-only directory/.test(teacherStaffPage.text) &&
+        /Contact details and account controls are available to/.test(teacherStaffPage.text) &&
+        !/Pause account/.test(teacherStaffPage.text),
+    );
+    check(
+      "a teacher is not shown a colleague's email address or phone number",
+      !teacherStaffPage.text.includes(accounts.head) && !teacherStaffPage.text.includes("+233201000001"),
+    );
+    const teacherDirectory = JSON.parse((await get(teacher.cookies, "/api/school/staff")).text);
+    check(
+      "the API withholds them too, so no browser is holding them to read back",
+      teacherDirectory.canManage === false &&
+        (teacherDirectory.staff ?? []).every((member) => member.email === null && member.phone === null && member.canPause === false),
+      `${(teacherDirectory.staff ?? []).length} member(s)`,
+    );
+    check(
+      "who teaches what is not a secret, so the directory a teacher reads is still whole",
+      (teacherDirectory.staff ?? []).some((member) => member.fullName === "Mrs Gifty Amoah") &&
+        (teacherDirectory.staff ?? []).some((member) => member.courses.length === 3),
+    );
+    const teacherWrite = await send(teacher.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-status",
+      membershipId: (teacherDirectory.staff ?? []).find((member) => member.fullName === "Mrs Gifty Amoah")?.membershipId,
+      status: "SUSPENDED",
+      reason: "Not this teacher's call to make.",
+    });
+    check(
+      "a teacher is refused every change",
+      teacherWrite.status === 403 && /administrator or headteacher/.test(teacherWrite.text),
+      `status ${teacherWrite.status}`,
+    );
+  } else {
+    skip("the teacher's read-only directory", `${accounts.teacher} could not sign in`);
+  }
+
+  if (READ_ONLY) {
+    skip("pausing, moving and resetting a member of staff", "--read-only was passed");
+  } else {
+    // Everything below is done to an account this run creates, so the seeded accounts the
+    // rest of the smoke signs in with keep the passwords they were seeded with.
+    const stamp = Date.now().toString().slice(-6);
+    const graceName = "Mrs Grace Owusu";
+    const graceEmail = `grace.${stamp}@${SLUG}.test`;
+    const gracePhone = `0245${stamp}`;
+    const gracePassword = "Smoke-Teacher-2026";
+    const graceSubject = `Smoke Studies ${stamp}`;
+
+    const created = await send(head.cookies, "POST", "/api/school/setup", {
+      action: "create-teacher",
+      fullName: graceName,
+      email: graceEmail,
+      phone: gracePhone,
+      staffNumber: `SMK-${stamp}`,
+      jobTitle: "Smoke Teacher",
+      initialPassword: gracePassword,
+    });
+    check(
+      "a teacher created in School setup lands in the staff directory",
+      created.status === 200,
+      String(created.body.message ?? created.text).slice(0, 140),
+    );
+    const subject = await send(head.cookies, "POST", "/api/school/setup", {
+      action: "create-subject",
+      name: graceSubject,
+      code: `SMK${stamp.slice(-3)}`,
+    });
+    check("a subject can be created for that teacher to hold", subject.status === 200, String(subject.body.message ?? subject.text).slice(0, 140));
+
+    const withGrace = JSON.parse((await get(head.cookies, "/api/school/staff")).text);
+    const grace = (withGrace.staff ?? []).find((member) => member.fullName === graceName) ?? {};
+    const jonas = (withGrace.staff ?? []).find((member) => member.fullName === "Mr Jonas Cudjoe") ?? {};
+    const smokeSubject = (withGrace.subjects ?? []).find((row) => row.name === graceSubject) ?? {};
+    check(
+      "the new account is waiting for a first sign-in it has not made yet",
+      grace.mustChangePassword === true && grace.canSignIn === true && withGrace.counts.awaitingFirstSignIn >= 1,
+      `awaiting ${withGrace.counts.awaitingFirstSignIn}`,
+    );
+    check(
+      "the directory offers leadership both changes for a teacher's account",
+      grace.canPause === true && grace.canResetPassword === true && grace.blockedReason === null,
+      JSON.stringify({ canPause: grace.canPause, canResetPassword: grace.canResetPassword }),
+    );
+
+    const assigned = await send(head.cookies, "POST", "/api/school/setup", {
+      action: "assign-teacher",
+      classId: FIXTURES.classId,
+      subjectId: smokeSubject.id,
+      teacherProfileId: grace.teacherProfileId,
+      academicYearId: FIXTURES.academicYearId,
+    });
+    check("the new teacher can be given a course", assigned.status === 200, String(assigned.body.message ?? assigned.text).slice(0, 140));
+    const holdingPage = await get(head.cookies, "/dashboard/staff");
+    check(
+      "the screen shows the course against the teacher who holds it",
+      holdingPage.text.includes(graceSubject) && holdingPage.text.includes(`Staff no. SMK-${stamp}`),
+      `${holdingPage.text.length} bytes`,
+    );
+
+    const noReason = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-status",
+      membershipId: grace.membershipId,
+      status: "SUSPENDED",
+      reason: "no",
+    });
+    check(
+      "pausing without a reason worth reading is refused with the rule quoted",
+      noReason.status === 400 && /at least 3 characters/.test(noReason.text),
+      noReason.text.slice(0, 140),
+    );
+    const selfPause = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-status",
+      membershipId: selfRow.membershipId,
+      status: "SUSPENDED",
+      reason: "Stepping down at the end of term.",
+    });
+    check(
+      "you cannot pause your own account from the directory",
+      selfPause.status === 400 && /your own account/i.test(selfPause.text),
+      selfPause.text.slice(0, 140),
+    );
+    const selfReset = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "reset-staff-password",
+      membershipId: selfRow.membershipId,
+      initialPassword: "Taken-Over-2026",
+    });
+    check(
+      "you cannot reset your own password from the directory either",
+      selfReset.status === 400 && /account settings/.test(selfReset.text),
+      selfReset.text.slice(0, 140),
+    );
+
+    const paused = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-status",
+      membershipId: grace.membershipId,
+      status: "SUSPENDED",
+      reason: "Away on study leave until the new term.",
+    });
+    check(
+      "a member of staff can be paused with a reason",
+      paused.status === 200 && /can no longer sign in/.test(String(paused.body.message ?? "")),
+      String(paused.body.message ?? paused.text).slice(0, 160),
+    );
+    const lockedOut = await signIn(graceEmail, gracePassword);
+    check(
+      "pausing an account really locks it out",
+      !lockedOut.session?.user?.id && turnedAway(await get(lockedOut.cookies, "/dashboard"), "/login"),
+      `sign-in answered ${lockedOut.status}`,
+    );
+    const twice = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-status",
+      membershipId: grace.membershipId,
+      status: "SUSPENDED",
+      reason: "Away on study leave, said twice.",
+    });
+    check("pausing an account that is already paused says so instead of writing again", twice.status === 409 && /already paused/.test(twice.text), twice.text.slice(0, 120));
+
+    const gapPage = await get(head.cookies, "/dashboard/staff");
+    const gapDirectory = JSON.parse((await get(head.cookies, "/api/school/staff")).text);
+    check(
+      "a paused teacher's course is named as one that looks covered and is not",
+      gapDirectory.counts.orphanedCourses >= 1 &&
+        /Courses that look covered and are not/.test(gapPage.text) &&
+        gapPage.text.includes(graceSubject) &&
+        /who cannot sign in/.test(gapPage.text),
+      `${gapDirectory.counts.orphanedCourses} orphaned`,
+    );
+    // React separates a dynamic value from the text around it with an HTML comment, so
+    // "Paused<!-- --> on <!-- -->1 December 2026" is what the screen really sends: read
+    // rendered sentences through a copy without them.
+    const plainText = (html) => html.replaceAll("<!-- -->", "");
+    check(
+      "the screen keeps the reason somebody gave, in their words",
+      /Paused on \d/.test(plainText(gapPage.text)) && /study leave until the new term/.test(plainText(gapPage.text)),
+    );
+
+    const restored = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-status",
+      membershipId: grace.membershipId,
+      status: "ACTIVE",
+    });
+    check(
+      "a paused account can be brought back",
+      restored.status === 200 && /can sign in to this school again/.test(String(restored.body.message ?? "")),
+      String(restored.body.message ?? restored.text).slice(0, 160),
+    );
+    const backDirectory = JSON.parse((await get(head.cookies, "/api/school/staff")).text);
+    const backGrace = (backDirectory.staff ?? []).find((member) => member.fullName === graceName) ?? {};
+    check(
+      "bringing it back keeps the record of why it was paused",
+      backGrace.statusReason === "Away on study leave until the new term." &&
+        /^\d{4}-\d{2}-\d{2}$/.test(String(backGrace.statusChangedOn)) &&
+        backDirectory.counts.orphanedCourses === 0,
+      String(backGrace.statusReason ?? "no reason kept"),
+    );
+    const backIn = await signIn(graceEmail, gracePassword);
+    check(
+      "and the account can sign in again, straight to the password it has not chosen",
+      Boolean(backIn.session?.user?.id) && turnedAway(await get(backIn.cookies, "/dashboard"), "/account/password"),
+      `must change password: ${backIn.session?.user?.mustChangePassword}`,
+    );
+
+    const course = (backGrace.courses ?? []).find((row) => row.subjectName === graceSubject) ?? {};
+    const moved = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "reassign-course",
+      assignmentId: course.assignmentId,
+      teacherProfileId: jonas.teacherProfileId,
+    });
+    check(
+      "a course can be moved from one teacher to another",
+      moved.status === 200 && String(moved.body.message ?? "").includes(`was moved from ${graceName} to Mr Jonas Cudjoe`),
+      String(moved.body.message ?? moved.text).slice(0, 180),
+    );
+    const movedBack = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "reassign-course",
+      assignmentId: course.assignmentId,
+      teacherProfileId: grace.teacherProfileId,
+    });
+    check("and moved back again", movedBack.status === 200, String(movedBack.body.message ?? movedBack.text).slice(0, 180));
+
+    // The gate the results screen enforces follows the directory, not the other way round:
+    // moving a course is what changes who may pour marks into it.
+    const resultsWindow = (await get(head.cookies, "/dashboard/results")).text.match(
+      /id="assessment-date"[^>]*min="([^"]*)"[^>]*max="([^"]*)"/,
+    );
+    const staffDate = resultsWindow ? (today >= resultsWindow[1] && today <= resultsWindow[2] ? today : resultsWindow[2]) : today;
+    const assessmentPayload = {
+      action: "create-assessment",
+      classId: FIXTURES.classId,
+      subjectId: smokeSubject.id,
+      title: `Smoke Test ${stamp}`,
+      assessmentDate: staffDate,
+      maxScore: "50.00",
+      weight: "1",
+    };
+    if (teacher.session.user?.id) {
+      const refusedTeacher = await send(teacher.cookies, "POST", "/api/school/results", assessmentPayload);
+      const allowedLeader = await send(head.cookies, "POST", "/api/school/results", assessmentPayload);
+      check(
+        "a teacher who no longer holds a course is refused it, and the refusal is about the course",
+        refusedTeacher.status === 403 && /assigned for the current academic year/.test(refusedTeacher.text) && allowedLeader.status === 200,
+        `teacher ${refusedTeacher.status}, leadership ${allowedLeader.status}`,
+      );
+    } else {
+      skip("the results gate following the directory", `${accounts.teacher} could not sign in`);
+    }
+
+    const removed = await send(head.cookies, "POST", "/api/school/staff", { action: "remove-assignment", assignmentId: course.assignmentId });
+    check(
+      "a course can be taken away from a teacher who no longer holds it",
+      removed.status === 200 && /no longer teaches/.test(String(removed.body.message ?? "")) && /Marks already saved are kept/.test(String(removed.body.message ?? "")),
+      String(removed.body.message ?? removed.text).slice(0, 180),
+    );
+    const afterRemove = JSON.parse((await get(head.cookies, "/api/school/staff")).text);
+    check(
+      "and the directory stops counting it, leaving the school where it started",
+      afterRemove.counts.assignments === withGrace.counts.assignments,
+      `${withGrace.counts.assignments} → ${afterRemove.counts.assignments}`,
+    );
+
+    const corrected = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "update-staff-profile",
+      teacherProfileId: grace.teacherProfileId,
+      staffNumber: `SMK-${stamp}A`,
+      jobTitle: "Smoke Teacher, Basic 3",
+    });
+    check(
+      "a staff number and job title can be corrected",
+      corrected.status === 200 && /details were updated/.test(String(corrected.body.message ?? "")),
+      String(corrected.body.message ?? corrected.text).slice(0, 180),
+    );
+    const taken = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "update-staff-profile",
+      teacherProfileId: grace.teacherProfileId,
+      staffNumber: "STAFF-002",
+    });
+    check(
+      "a staff number another teacher holds is refused rather than quietly shared",
+      taken.status === 409 && /already uses that staff number/.test(taken.text),
+      taken.text.slice(0, 140),
+    );
+    const unchanged = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "update-staff-profile",
+      teacherProfileId: grace.teacherProfileId,
+      staffNumber: `SMK-${stamp}A`,
+      jobTitle: "Smoke Teacher, Basic 3",
+    });
+    check(
+      "saving what the record already says is refused rather than logged as a change",
+      unchanged.status === 409 && /Nothing to save/.test(unchanged.text),
+      unchanged.text.slice(0, 140),
+    );
+
+    const resetPassword = "Smoke-Reset-2026";
+    const reset = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "reset-staff-password",
+      membershipId: grace.membershipId,
+      initialPassword: resetPassword,
+    });
+    check(
+      "a new initial password can be issued for a teacher's account",
+      reset.status === 200 && /must change this password at first sign-in/.test(String(reset.body.message ?? "")),
+      String(reset.body.message ?? reset.text).slice(0, 180),
+    );
+    check(
+      "the password is never echoed back to the browser that asked",
+      !reset.text.includes(resetPassword) && !reset.text.includes(gracePassword),
+    );
+    const oldPassword = await signIn(graceEmail, gracePassword);
+    const newPassword = await signIn(graceEmail, resetPassword);
+    check(
+      "the old password stops working and the new one starts",
+      !oldPassword.session?.user?.id && Boolean(newPassword.session?.user?.id),
+      `old ${oldPassword.status}, new ${newPassword.status}`,
+    );
+
+    const crossOriginStaff = await fetch(`${BASE}/api/school/staff`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: head.cookies.header(), origin: "https://evil.example" },
+      body: JSON.stringify({ action: "set-staff-status", membershipId: grace.membershipId, status: "SUSPENDED", reason: "Somewhere else entirely." }),
+    });
+    check("a staff change from another origin is refused", crossOriginStaff.status === 403, `status ${crossOriginStaff.status}`);
+
+    const staffLog = await get(head.cookies, "/api/school/activity/export");
+    check(
+      "every staff change reached the audit log",
+      [
+        "Staff account paused",
+        "Staff account reactivated",
+        "Staff details updated",
+        "Course reassigned to another teacher",
+        "Teacher assignment removed",
+        "Staff password reset by leadership",
+      ].every((label) => staffLog.text.includes(label)),
+      `${rowsIn(staffLog.text)} rows`,
+    );
+    check(
+      "the log records the reset without recording the password",
+      staffLog.text.includes(graceName) && !staffLog.text.includes(resetPassword) && !staffLog.text.includes(gracePassword) && !/\$2[aby]\$/.test(staffLog.text),
+    );
+    check(
+      "the activity screen shows what the download shows",
+      (await get(head.cookies, "/dashboard/activity")).text.includes("Staff account paused"),
+    );
+  }
+
   // ── Platform administrator ─────────────────────────────────────────────────
   if (SKIP_PLATFORM) {
     skip("platform checks", "--skip-platform was passed");

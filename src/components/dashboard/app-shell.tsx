@@ -16,7 +16,9 @@ const navigation = [
   { label: "Results", icon: BookOpenCheck, href: "/dashboard/results", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
   { label: "Report cards", icon: ScrollText, href: "/dashboard/report-cards", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "TEACHER"] as SchoolRole[] },
   { label: "Activity log", icon: History, href: "/dashboard/activity", ready: true, adminOnly: true },
-  { label: "Staff & classes", icon: BookOpenCheck, href: "#staff", ready: false, adminOnly: false },
+  // Read by every member of staff — who teaches what is not a secret in a school — and
+  // written only by leadership, which the service decides rather than the nav.
+  { label: "Staff & classes", icon: UsersRound, href: "/dashboard/staff", ready: true, adminOnly: false, roles: ["SCHOOL_ADMIN", "HEADTEACHER", "BURSAR", "TEACHER"] as SchoolRole[] },
   { label: "Messages", icon: MessageCircleMore, href: "/dashboard/messages", ready: true, adminOnly: true },
   { label: "Calendar", icon: CalendarDays, href: "#calendar", ready: false, adminOnly: false },
 ];
@@ -50,7 +52,7 @@ export function AppShell({
     if ("roles" in item && item.roles && !item.roles.some((role) => roles.includes(role))) return false;
     return true;
   });
-  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : pathname.startsWith("/dashboard/activity") ? "Activity log" : pathname.startsWith("/dashboard/messages") ? "Messages" : "Overview";
+  const currentPage = pathname === "/dashboard/setup" ? "School setup" : pathname.startsWith("/dashboard/students") ? "Students" : pathname.startsWith("/dashboard/fees") ? "School fees" : pathname.startsWith("/dashboard/attendance") ? "Attendance" : pathname.startsWith("/dashboard/results") ? "Assessment marks" : pathname.startsWith("/dashboard/activity") ? "Activity log" : pathname.startsWith("/dashboard/staff") ? "Staff & classes" : pathname.startsWith("/dashboard/messages") ? "Messages" : "Overview";
 
   return (
     <div className="min-h-screen bg-[#f5f7fb]">
