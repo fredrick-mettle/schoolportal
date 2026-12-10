@@ -155,6 +155,19 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   // Handing a recorded message to a person is a privileged act: the link inside a
   // password reset message is a credential, so every reveal is attributable.
   PLATFORM_NOTIFICATION_LINK_REVEALED: { label: "Recorded message revealed", group: "platform" },
+
+  // The platform's own ledger. Every one of these changes what a school is entitled to or
+  // what the platform says about money, so none of them may happen without a row here —
+  // including the subscription a school is given when it registers itself, which has no
+  // signed-in actor to name and is recorded as the system's.
+  SUBSCRIPTION_PLAN_CREATED: { label: "Subscription plan created", group: "platform" },
+  SUBSCRIPTION_PLAN_UPDATED: { label: "Subscription plan changed", group: "platform" },
+  SUBSCRIPTION_PLAN_DEACTIVATED: { label: "Subscription plan deactivated", group: "platform" },
+  SUBSCRIPTION_PLAN_REACTIVATED: { label: "Subscription plan reactivated", group: "platform" },
+  SCHOOL_SUBSCRIPTION_STARTED: { label: "School put on a plan", group: "platform" },
+  SCHOOL_SUBSCRIPTION_CHANGED: { label: "School subscription changed", group: "platform" },
+  SUBSCRIPTION_PAYMENT_RECORDED: { label: "Subscription payment recorded", group: "platform" },
+  PLATFORM_SETTINGS_UPDATED: { label: "Platform settings saved", group: "platform" },
 };
 
 /** Model names as they appear in `entityType`, rendered for people. */
@@ -180,6 +193,10 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   TermResultFinalizationEntry: "Result comment",
   ActivityLog: "Activity log",
   ImportJob: "Imported file",
+  SubscriptionPlan: "Subscription plan",
+  SchoolSubscription: "School subscription",
+  SubscriptionPayment: "Subscription payment",
+  PlatformSetting: "Platform setting",
 };
 
 /** Detail keys whose generic rendering would be unclear. */
@@ -217,6 +234,17 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   previousDates: "Previous dates",
   eventCategory: "Kind of day",
   classLabel: "Class",
+  changes: "What changed",
+  keys: "Settings changed",
+  periodEndsAt: "Period ends",
+  graceEndsAt: "Grace until",
+  schoolsOnPlan: "Schools on this plan",
+  planName: "Plan",
+  trialDays: "Trial days",
+  covers: "Covers",
+  pupilLimit: "Pupils allowed",
+  staffSeatLimit: "Staff seats allowed",
+  monthlyAmount: "Monthly amount",
 };
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);
