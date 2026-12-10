@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/db/prisma";
-import { registrationOpenOf, supportLineOf, type PublicPlatformSettings } from "@/server/services/subscriptions";
+import { planForNewSchool, registrationOpenOf, supportLineOf, type PublicPlatformSettings } from "@/server/services/subscriptions";
 
 /**
  * The two reads of the platform's settings that happen with no transaction to hand.
@@ -56,4 +56,20 @@ export async function registrationGate(): Promise<{ open: boolean; message: stri
     message: `SchoolDesk is not registering new schools at the moment.${settings.notice ? ` ${settings.notice}` : ""}${reach}`,
     settings,
   };
+}
+
+/**
+ * The plan a school that registers itself would start on.
+ *
+ * Shown on the registration form before anybody fills it in, so the answer to "what am I
+ * signing up for?" is on the screen rather than in a reply they have to earn by submitting.
+ * Read through a transaction of its own, because this happens with no caller context: the
+ * person reading it has no school and no account, and `plan_registration_read` admits the
+ * catalogue to a registration precisely so that this read works.
+ */
+export async function planForNewSchools(): Promise<{ name: string; trialDays: number; pupilLimit: number } | null> {
+  return prisma.$transaction(async (tx) => {
+    const plan = await planForNewSchool(tx);
+    return plan ? { name: plan.name, trialDays: plan.trialDays, pupilLimit: plan.pupilLimit } : null;
+  });
 }

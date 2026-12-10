@@ -8,6 +8,7 @@ import { accraDateKey } from "@/lib/format";
 import { normalizeGhanaPhone } from "@/lib/phone";
 import { withTenantContext } from "@/lib/tenancy/context";
 import { ensureParentProfile } from "@/server/services/guardian-profiles";
+import { capacityMessageOf, pupilCapacityOf } from "@/server/services/subscriptions";
 import {
   getActiveTermWithNames,
   getAssessmentRoster,
@@ -619,8 +620,24 @@ export async function importStudents(input: StudentImportInput): Promise<Student
         existingStudents.map((student) => [student.admissionNumber.toUpperCase(), student]),
       );
 
+      /**
+       * The plan's pupil limit, read once for the whole file.
+       *
+       * Once, not per row: the number a file is measured against must not move while it is
+       * being written, and 200 counts of the same table is a cost nobody asked for. A school
+       * with no subscription has no limit at all, which is the asymmetry `pupilCapacityOf`
+       * documents — a missing plan is the platform's omission, not a reason to refuse a
+       * child a place. A row that would take the school past its limit fails on its own, so
+       * the places that do fit are used and the preview says exactly which rows did not,
+       * rather than the whole file being thrown away for one pupil too many.
+       */
+      const capacity = await pupilCapacityOf(tx, input.schoolId);
+      const room = capacity === null ? null : Math.max(0, capacity.pupilLimit - capacity.pupilCount);
+
       const outcomes: ImportOutcome[] = [];
       const startsOn = new Date(`${input.startsOn}T00:00:00.000Z`);
+      /** Places this file has taken so far, so "already has" counts the rows already written. */
+      let placesTaken = 0;
 
       for (const row of file.rows) {
         if (row.problems.length > 0) {
@@ -662,9 +679,24 @@ export async function importStudents(input: StudentImportInput): Promise<Student
           continue;
         }
 
+        if (capacity !== null && room !== null && placesTaken >= room) {
+          outcomes.push({
+            rowNumber: row.rowNumber,
+            status: "FAILED",
+            message: clip(
+              capacityMessageOf({ ...capacity, pupilCount: capacity.pupilCount + placesTaken }, 1),
+              IMPORT_ROW_MESSAGE_MAX,
+            ),
+            label: row.label,
+            studentId: null,
+          });
+          continue;
+        }
+
         const savepoint = `import_row_${row.rowNumber}`;
         await tx.$executeRawUnsafe(`SAVEPOINT ${savepoint}`);
         try {
+          placesTaken += 1;
           const student = await tx.student.create({
             data: {
               schoolId: input.schoolId,

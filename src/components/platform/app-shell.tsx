@@ -9,10 +9,10 @@ import { buttonClassName } from "@/components/ui/button";
 const links = [
   { href: "/platform", label: "Overview", icon: LayoutDashboard, ready: true },
   { href: "/platform/schools", label: "Schools", icon: Building2, ready: true },
-  { href: "#subscriptions", label: "Subscriptions", icon: CreditCard, ready: false },
+  { href: "/platform/subscriptions", label: "Subscriptions", icon: CreditCard, ready: true },
   { href: "/platform/notifications", label: "Recorded messages", icon: MessagesSquare, ready: true },
   { href: "/platform/activity", label: "System activity", icon: Activity, ready: true },
-  { href: "#settings", label: "Settings", icon: Settings2, ready: false },
+  { href: "/platform/settings", label: "Settings", icon: Settings2, ready: true },
 ];
 
 export function PlatformAppShell({ children, email }: { children: React.ReactNode; email: string | null }) {
@@ -30,7 +30,7 @@ export function PlatformAppShell({ children, email }: { children: React.ReactNod
             return <a key={label} href={href} className={`flex min-h-10 items-center gap-3 rounded-xl px-3 text-sm font-semibold ${active ? "bg-blue-50 text-blue-700" : "text-slate-600 hover:bg-slate-50"}`}><Icon size={17} />{label}</a>;
           })}
         </nav>
-        <div className="mt-auto px-3 text-[10px] leading-5 text-slate-400">Platform billing and analytics will be introduced in the subscription phase.</div>
+        <div className="mt-auto px-3 text-[10px] leading-5 text-slate-400">Nothing is charged here: a subscription payment is a record of money that moved elsewhere, not an instruction to move it.</div>
       </aside>
       <div className="lg:pl-[250px]">
         <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">

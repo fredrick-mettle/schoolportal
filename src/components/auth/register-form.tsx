@@ -3,11 +3,20 @@
 import { FormEvent, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { ArrowLeft, ArrowRight, LoaderCircle, ShieldCheck } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarClock, LoaderCircle, ShieldCheck } from "lucide-react";
 import { Brand } from "@/components/brand";
 import { buttonClassName } from "@/components/ui/button";
 
-export function RegisterForm() {
+/**
+ * The plan a school that registers is put on, quoted on the form before it is filled in.
+ *
+ * Saying it up front is the honest half of a trial: a school that discovers its limits after
+ * registering, at the moment it tries to add its 601st pupil, learns about the plan as a
+ * refusal rather than as a term. It is also why the number is here rather than in the reply.
+ */
+export type RegisterPlan = { name: string; trialDays: number; pupilLimit: number };
+
+export function RegisterForm({ notice, plan }: { notice?: string | null; plan?: RegisterPlan | null }) {
   const router = useRouter();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -57,12 +66,20 @@ export function RegisterForm() {
             <div className="rounded-2xl border border-white/10 bg-white/[0.06] p-5">
               <div className="flex items-center gap-2 text-sm font-semibold"><ShieldCheck size={18} className="text-teal-300" /> School data is kept separate</div>
               <p className="mt-2 text-xs leading-5 text-blue-100/70">Registration creates a school administrator account. Super Admin access cannot be self-assigned.</p>
+              {plan && <p className="mt-2 text-xs leading-5 text-blue-100/70">Your workspace opens on the {plan.name} plan for {plan.trialDays} days, with room for {plan.pupilLimit.toLocaleString("en-GH")} pupils.</p>}
             </div>
           </aside>
           <section className="p-6 sm:p-10">
             <p className="eyebrow">School registration</p>
             <h2 className="mt-2 text-2xl font-bold tracking-tight text-navy-900">Create your workspace</h2>
             <p className="mt-2 text-sm leading-6 text-slate-500">Use a school administrator email and a Ghana phone number. Passwords must be at least 12 characters.</p>
+            {notice && (
+              <div className="mt-4 rounded-2xl border border-blue-100 bg-blue-50/70 px-4 py-3">
+                <p className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.14em] text-blue-700"><CalendarClock size={14} /> From the platform team</p>
+                <p className="mt-1.5 text-sm leading-6 text-slate-700">{notice}</p>
+              </div>
+            )}
+            {plan && <p className="mt-4 text-xs leading-5 text-slate-500">You will start on <span className="font-bold text-slate-700">{plan.name}</span> for {plan.trialDays} days. Nothing is charged here; no card details are asked for at any point.</p>}
 
             <form onSubmit={onSubmit} className="mt-7 grid gap-5 sm:grid-cols-2">
               <div className="sm:col-span-2">

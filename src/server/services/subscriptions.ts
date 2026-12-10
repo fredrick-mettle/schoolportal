@@ -870,6 +870,121 @@ export async function getSubscriptionWorkspace(
   };
 }
 
+// ── What a school is entitled to, read from its own side ────────────────────────────────
+
+export type SchoolEntitlement = {
+  planName: string;
+  planCode: string;
+  status: SubscriptionStatusValue;
+  statusLabel: string;
+  /** Whether the period has gone by, in the words the platform's own ledger uses. */
+  stateLabel: string;
+  isLapsed: boolean;
+  isInGrace: boolean;
+  daysRemaining: number;
+  periodEndsAtLabel: string;
+  monthlyAmountLabel: string;
+  pupilCount: number;
+  pupilLimit: number;
+  pupilHeadroom: number;
+  seatCount: number;
+  seatLimit: number;
+  seatHeadroom: number;
+  recordedTotalLabel: string;
+  latestPayment: { number: string; coversLabel: string } | null;
+  /** One sentence for the school's own screen, written from the facts above. */
+  sentence: string;
+};
+
+/**
+ * A school's own view of its entitlement.
+ *
+ * The platform's ledger above is read in a platform context and sees every school; this is
+ * read in the school's own tenant context and sees one, which is what row-level security
+ * allows it to see (`subscription_tenant_read`, `plan_own_subscription_read`,
+ * `payment_tenant_read`). Both are built from the same `periodOf` and the same labels, so a
+ * school and an operator reading the same subscription on the same day are told the same
+ * thing about it — the alternative is a headteacher whose screen says "trial, 9 days left"
+ * while the platform's says "past due".
+ *
+ * `null` when the school has no subscription: nothing to show, and nothing to enforce.
+ */
+export async function getSchoolEntitlement(
+  tx: TransactionClient,
+  schoolId: string,
+  { today = accraDateKey() }: { today?: string } = {},
+): Promise<SchoolEntitlement | null> {
+  const subscription = await tx.schoolSubscription.findUnique({
+    where: { schoolId },
+    include: { plan: true, payments: { orderBy: { recordedAt: "desc" }, take: 1 } },
+  });
+  if (!subscription) return null;
+
+  // Counted in the same transaction as the subscription, so "24 of 600 pupils" is a
+  // statement about one moment. The total recorded is an aggregate rather than a sum of the
+  // rows above: only the latest payment is read here, and a ledger of 40 rows should not be
+  // fetched to add up a figure the database can add up.
+  const [pupilCount, seatCount, totals] = await Promise.all([
+    tx.student.count({ where: { schoolId, status: "ACTIVE" } }),
+    tx.schoolMembership.count({ where: { schoolId, status: "ACTIVE" } }),
+    tx.subscriptionPayment.aggregate({ where: { schoolId }, _sum: { amount: true } }),
+  ]);
+
+  const plan = subscription.plan;
+  const periodEndsAt = dateKeyFromDate(subscription.currentPeriodEndsAt) ?? today;
+  const period = periodOf({
+    status: subscription.status,
+    currentPeriodEndsAt: periodEndsAt,
+    graceEndsAt: dateKeyFromDate(subscription.graceEndsAt),
+    today,
+  });
+  const latest = subscription.payments[0] ?? null;
+  const recorded = totals._sum.amount?.toFixed(2) ?? "0.00";
+  const pupilHeadroom = Math.max(plan.pupilLimit - pupilCount, 0);
+  const seatHeadroom = Math.max(plan.staffSeatLimit - seatCount, 0);
+  const statusLabel = SUBSCRIPTION_STATUS_LABELS[subscription.status];
+
+  // The sentence is assembled from the same facts the numbers are, so it can never disagree
+  // with them. A trial that is running says how long it has; a period that has gone by says
+  // who to ask, because a school that cannot add a pupil and does not know why will assume
+  // the product has broken.
+  const sentence = period.isLapsed
+    ? `Your ${statusLabel.toLowerCase()} period ended ${period.stateLabel.replace(/^Period ended /, "").toLowerCase() || "already"}, so the platform team needs to record a payment or move you to another plan before anything new can be added.`
+    : subscription.status === "TRIAL"
+      ? `You are on the ${plan.name} plan, on trial until ${shortDate(periodEndsAt)} — ${period.daysRemaining} day${period.daysRemaining === 1 ? "" : "s"} of it left, with room for ${pupilHeadroom.toLocaleString("en-GH")} more pupils.`
+      : `You are on the ${plan.name} plan until ${shortDate(periodEndsAt)}${period.isInGrace ? `, and the platform has given you until ${shortDate(dateKeyFromDate(subscription.graceEndsAt) ?? periodEndsAt)} to settle it` : ""}. Room for ${pupilHeadroom.toLocaleString("en-GH")} more pupils and ${seatHeadroom} more staff seats.`;
+
+  return {
+    planName: plan.name,
+    planCode: plan.code,
+    status: subscription.status,
+    statusLabel,
+    stateLabel: period.stateLabel,
+    isLapsed: period.isLapsed,
+    isInGrace: period.isInGrace,
+    daysRemaining: period.daysRemaining,
+    periodEndsAtLabel: shortDate(periodEndsAt),
+    monthlyAmountLabel: formatGhs(plan.monthlyAmount.toFixed(2)),
+    pupilCount,
+    pupilLimit: plan.pupilLimit,
+    pupilHeadroom,
+    seatCount,
+    seatLimit: plan.staffSeatLimit,
+    seatHeadroom,
+    recordedTotalLabel: formatGhs(recorded),
+    latestPayment: latest
+      ? {
+          number: latest.number,
+          coversLabel:
+            dateKeyFromDate(latest.coversFrom) === dateKeyFromDate(latest.coversTo)
+              ? shortDate(dateKeyFromDate(latest.coversFrom) ?? today)
+              : `${shortDate(dateKeyFromDate(latest.coversFrom) ?? today)} to ${shortDate(dateKeyFromDate(latest.coversTo) ?? today)}`,
+        }
+      : null,
+    sentence,
+  };
+}
+
 // ── The platform's record of its own decisions ──────────────────────────────────────────
 
 /**

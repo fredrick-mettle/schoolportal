@@ -6,6 +6,8 @@ import { requireActiveSchoolContext } from "@/lib/auth/context";
 import { auth } from "@/lib/auth";
 import { formatGhanaDate, formatGhs } from "@/lib/format";
 import { getBursarDashboardData, getDashboardData, getTeacherDashboardData } from "@/server/services/dashboard";
+import { getSchoolEntitlement } from "@/server/services/subscriptions";
+import { withTenantContext } from "@/lib/tenancy/context";
 
 export const metadata: Metadata = { title: "School overview" };
 
@@ -28,22 +30,43 @@ export default async function DashboardPage() {
   const firstName = session?.user?.name || "School user";
   const isSchoolAdmin = context.roles.some((role) => role === "SCHOOL_ADMIN" || role === "HEADTEACHER");
 
+  /**
+   * What this school is entitled to, read in its own tenant context.
+   *
+   * Shown to everybody who signs in, in the sidebar, and spelled out for leadership here —
+   * because the first time a headteacher hears about a plan should not be the refusal that
+   * stops them adding a pupil. A school with no plan on record gets nothing: no plan is no
+   * limit, and a blank space is more honest than a panel explaining an omission of the
+   * platform's own.
+   */
+  const entitlement = await withTenantContext(context.schoolId, (tx) => getSchoolEntitlement(tx, context.schoolId));
+
   if (!isSchoolAdmin) {
     const [finance, teaching] = await Promise.all([
       context.roles.includes("BURSAR") ? getBursarDashboardData(context.schoolId) : Promise.resolve(null),
       context.roles.includes("TEACHER") ? getTeacherDashboardData(context.schoolId, context.membershipId) : Promise.resolve(null),
     ]);
-    return <AppShell schoolName={context.schoolName} isDemo={context.isDemo} userName={firstName} roles={context.roles}><RoleDashboard firstName={firstName} finance={finance} teaching={teaching} /></AppShell>;
+    return <AppShell schoolName={context.schoolName} isDemo={context.isDemo} userName={firstName} roles={context.roles} entitlement={entitlement}><RoleDashboard firstName={firstName} finance={finance} teaching={teaching} /></AppShell>;
   }
 
   const dashboard = await getDashboardData(context.schoolId);
 
   return (
-    <AppShell schoolName={context.schoolName} isDemo={context.isDemo} userName={firstName} roles={context.roles}>
+    <AppShell schoolName={context.schoolName} isDemo={context.isDemo} userName={firstName} roles={context.roles} entitlement={entitlement}>
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div><p className="eyebrow">School overview</p><h1 className="mt-1 text-2xl font-bold tracking-tight text-navy-900 sm:text-3xl">Good day, {firstName.split(" ")[0]}</h1><p className="mt-1.5 text-sm text-slate-500">Here’s your school snapshot for {formatGhanaDate(new Date(), { weekday: "long", day: "numeric", month: "long", year: "numeric" })}.</p></div>
         <div className="inline-flex w-fit items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-600"><CalendarDays size={15} className="text-blue-600" /> Current term: <span className="text-navy-900">{dashboard.currentTerm}</span></div>
       </div>
+
+      {entitlement && (
+        <div className={`mt-5 flex items-start gap-3 rounded-xl border px-4 py-3 text-sm ${entitlement.isLapsed ? "border-rose-200 bg-rose-50 text-rose-900" : "border-slate-200 bg-white text-slate-600"}`}>
+          <CreditCard size={17} className={`mt-0.5 shrink-0 ${entitlement.isLapsed ? "text-rose-600" : "text-blue-600"}`} />
+          <p className="leading-6">
+            <span className="font-bold">Your plan.</span> {entitlement.sentence} {entitlement.pupilCount.toLocaleString("en-GH")} of {entitlement.pupilLimit.toLocaleString("en-GH")} pupils and {entitlement.seatCount} of {entitlement.seatLimit} staff seats are in use.
+            {entitlement.latestPayment && <> The latest payment the platform recorded is {entitlement.latestPayment.number}, covering {entitlement.latestPayment.coversLabel}; {entitlement.recordedTotalLabel} in all.</>}
+          </p>
+        </div>
+      )}
 
       {context.isDemo && <div className="mt-5 flex items-start gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"><CircleHelp size={17} className="mt-0.5 shrink-0" /><p><span className="font-bold">Demo workspace.</span> These records are sample data for product evaluation and are not a real school’s records.</p></div>}
 

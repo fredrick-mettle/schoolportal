@@ -8,6 +8,7 @@ import { normalizeGhanaPhone } from "@/lib/phone";
 import { withTenantContext, type TransactionClient } from "@/lib/tenancy/context";
 import { ensureParentProfile } from "@/server/services/guardian-profiles";
 import { studentDirectoryInclude } from "@/server/services/students";
+import { PlanLimitError, assertPlanAllowsPupils } from "@/server/services/subscriptions";
 
 export const runtime = "nodejs";
 
@@ -164,6 +165,17 @@ export async function POST(request: Request) {
           const yearStartsOn = academicYear.startsOn.toISOString().slice(0, 10);
           const yearEndsOn = academicYear.endsOn.toISOString().slice(0, 10);
           if (payload.startsOn < yearStartsOn || payload.startsOn > yearEndsOn) throw new Error("Enrollment date must fall within the active academic year.");
+
+          /**
+           * The plan's pupil limit, before anything is written.
+           *
+           * Checked inside the same transaction as the create, so the count it is measured
+           * against is the count as of this write rather than as of the page load that
+           * opened the form. A school with no subscription passes straight through: no plan
+           * is no limit, and a platform that has not put a school on one has not earned the
+           * right to refuse it a pupil.
+           */
+          await assertPlanAllowsPupils(tx, context.schoolId, 1);
 
           const student = await tx.student.create({
             data: {
@@ -385,6 +397,11 @@ export async function POST(request: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : "Student record could not be saved.";
     if (message === "SCHOOL_ACCESS_PAUSED") return NextResponse.json({ error: "This school workspace is suspended." }, { status: 403 });
+    // A full plan is a refusal of this write, not a bug, and the sentence is written for the
+    // headteacher standing next to the pupil: it names the plan, both numbers and the two
+    // ways out. Checked before the message-pattern matching below, which is deliberately
+    // narrow about whose sentences it is allowed to repeat.
+    if (error instanceof PlanLimitError) return NextResponse.json({ error: error.message }, { status: 409 });
     if (message === "GUARDIAN_CONTACT_CONFLICT") return NextResponse.json({ error: "A guardian contact conflicts with an existing account. Verify the phone/email with the school administrator before linking." }, { status: 409 });
     if (message === "STUDENT_NOT_FOUND") return NextResponse.json({ error: "Student record not found in this school." }, { status: 404 });
     if (message === "GUARDIAN_NOT_FOUND") return NextResponse.json({ error: "That guardian link no longer exists on this student. Reload the page and try again." }, { status: 404 });

@@ -214,19 +214,22 @@ CREATE TABLE "PlatformSetting" (
 CREATE INDEX "PlatformSetting_updatedAt_idx" ON "PlatformSetting"("updatedAt");
 
 -- ── Row-level security ──────────────────────────────────────────────────────────────────
--- Eleven policies rather than one tenant_scope per table, because these four tables are
--- read by three different callers and written by one:
+-- Twelve policies rather than one tenant_scope per table, because these four tables are
+-- read by four different callers and written by one:
 --
 --   * the platform writes all of them, in a verified platform-admin transaction;
 --   * a school reads its own subscription and its own payments, and reads the plan those
 --     rows point at — which it has to be able to do, or "24 of 600 pupils" cannot be
 --     rendered on its own screen;
---   * a caller with no school at all reads the public settings, and a school being
---     registered reads the active plans, because that is the plan it is about to be put on.
+--   * a caller with no school at all reads the public settings;
+--   * a school being registered reads the active plans — that is the plan it is about to
+--     be put on — and writes its own trial subscription, and nothing else.
 --
 -- A single FOR ALL policy on an entitlement table would let a school write its own
 -- subscription and its own payments, which is a school setting its own price. So: SELECT
--- for the tenant, ALL for the platform, and the two never in one policy.
+-- for the tenant, ALL for the platform, and the two never in one policy. The one INSERT a
+-- registering caller may make is its own policy, gated on the registration GUC the core
+-- migration already uses, and narrowed to a trial for the school being registered.
 
 ALTER TABLE "SubscriptionPlan" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "SubscriptionPlan" FORCE ROW LEVEL SECURITY;
@@ -258,15 +261,28 @@ CREATE POLICY "plan_own_subscription_read" ON "SubscriptionPlan"
 
 -- A school being registered has no subscription yet, which is the whole point of the
 -- transaction it is in, so the plan it is about to start on has to be readable by the
--- registration context. Active plans only: what a plan the platform has retired said is
--- not a fact a new caller needs.
+-- registration context — gated on the same GUC the core migration's
+-- `school_registration_insert` uses, so no other caller gets the price list. Active plans
+-- only: what a plan the platform has retired said is not a fact a new caller needs.
 CREATE POLICY "plan_registration_read" ON "SubscriptionPlan"
   FOR SELECT
-  USING ("isActive");
+  USING (current_setting('app.registering_school', true) = 'true' AND "isActive");
 
 CREATE POLICY "subscription_tenant_read" ON "SchoolSubscription"
   FOR SELECT
   USING ("schoolId"::text = current_setting('app.current_school_id', true));
+
+-- The one write a registering caller may make: its own subscription, on trial, for the
+-- school it is in the middle of creating. It may not choose ACTIVE, may not choose a
+-- period, and may not write a row for any other school — a school that has just been
+-- created by somebody with no account is not somebody who gets to set its own terms.
+CREATE POLICY "subscription_registration_insert" ON "SchoolSubscription"
+  FOR INSERT
+  WITH CHECK (
+    current_setting('app.registering_school', true) = 'true'
+    AND "status" = 'TRIAL'
+    AND "schoolId"::text = current_setting('app.current_school_id', true)
+  );
 
 CREATE POLICY "subscription_platform_write" ON "SchoolSubscription"
   FOR ALL
