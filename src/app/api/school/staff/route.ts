@@ -5,6 +5,7 @@ import { getAuthContext } from "@/lib/auth/context";
 import { isSameOriginRequest } from "@/lib/auth/origin";
 import { isDatabaseError, isUniqueConflict } from "@/lib/db/errors";
 import { withTenantContext } from "@/lib/tenancy/context";
+import { PlanLimitError, assertPlanAllowsStaffSeats } from "@/server/services/subscriptions";
 import {
   courseLabelOf,
   getStaffWorkspace,
@@ -210,6 +211,13 @@ export async function POST(request: Request) {
             throw new StaffActionError(400, `Say why this account is being paused, in at least ${STAFF_REASON_MIN} characters.`);
           }
 
+          // Bringing an account back takes a staff seat, so it is checked the way a new
+          // teacher is: pausing somebody to free a seat and then un-pausing them must not be
+          // a way past a plan's limit. Checked after the permission decisions above, so a
+          // person who has no business changing this account is told that rather than
+          // something about the school's plan.
+          if (payload.status === "ACTIVE") await assertPlanAllowsStaffSeats(tx, context.schoolId, 1);
+
           await tx.schoolMembership.update({
             where: { id: target.id },
             data: {
@@ -379,6 +387,9 @@ export async function POST(request: Request) {
     return NextResponse.json(result);
   } catch (error) {
     if (error instanceof StaffActionError) return NextResponse.json({ error: error.message }, { status: error.status });
+    // The plan's seat limit, in the service's own words: it names the plan, both numbers and
+    // the two ways out, none of which a generic "changes could not be saved" would say.
+    if (error instanceof PlanLimitError) return NextResponse.json({ error: error.message }, { status: 409 });
     if (isUniqueConflict(error)) {
       return NextResponse.json({ error: "Another member of staff in this school already uses that staff number." }, { status: 409 });
     }

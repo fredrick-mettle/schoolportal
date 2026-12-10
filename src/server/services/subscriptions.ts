@@ -599,6 +599,8 @@ export type SubscriptionPaymentView = {
   reference: string | null;
   coversLabel: string;
   note: string | null;
+  /** The day it was recorded, as a key: sortable, and what a downloaded statement orders by. */
+  recordedAt: string;
   recordedAtLabel: string;
 };
 
@@ -693,6 +695,7 @@ function paymentViewOf(payment: StoredPayment): SubscriptionPaymentView {
     reference: payment.reference,
     coversLabel: coversFrom === coversTo ? shortDate(coversFrom) : `${shortDate(coversFrom)} to ${shortDate(coversTo)}`,
     note: payment.note,
+    recordedAt: dateKeyFromDate(payment.recordedAt) ?? "",
     recordedAtLabel: formatGhanaDate(payment.recordedAt, { day: "2-digit", month: "short", year: "numeric" }),
   };
 }
@@ -868,6 +871,121 @@ export async function getSubscriptionWorkspace(
     limits: { maxRows: MAX_SUBSCRIPTION_ROWS },
     truncated,
   };
+}
+
+/**
+ * The ledger as one file: what is for sale, who is on what, and what has been received.
+ *
+ * Built from the same workspace the screen reads, so a download cannot disagree with what an
+ * operator has just looked at — the rule every other export in the product follows. Three
+ * sections rather than one table, because the three questions have different shapes and a
+ * file that flattened them would repeat a plan's limits on every receipt row and a school's
+ * name on every one of its receipts.
+ *
+ * The receipts are ordered newest first across every school, which needs a sortable day and
+ * is why a payment view carries `recordedAt` as a key beside its label.
+ */
+export function subscriptionLedgerCsvRows(input: {
+  workspace: SubscriptionWorkspace;
+  heading: string;
+  exportedBy: string;
+}) {
+  const { workspace, heading, exportedBy } = input;
+  const receipts = workspace.schools
+    .flatMap((school) => (school.subscription?.payments ?? []).map((payment) => ({ payment, schoolName: school.schoolName })))
+    .sort((one, two) => two.payment.recordedAt.localeCompare(one.payment.recordedAt) || two.payment.number.localeCompare(one.payment.number));
+
+  const rows: Array<Array<string | number>> = [
+    [heading],
+    ["Downloaded by", exportedBy],
+    ["Read on", shortDate(workspace.today)],
+    ["Schools in this file", workspace.counts.schools],
+    ["On a plan", workspace.counts.subscribed],
+    ["Receipts in this file", workspace.counts.payments],
+    ["Owed each month", workspace.totals.monthlyRecurringLabel],
+    ["On trial each month", workspace.totals.onTrialMonthlyLabel],
+    ["Recorded this year", workspace.totals.recordedThisYearLabel],
+    ["Recorded in all", workspace.totals.recordedAllTimeLabel],
+    [
+      "Charged by SchoolDesk",
+      "Nothing. No payment provider is connected to this deployment, so every amount here is the record of money that moved elsewhere.",
+    ],
+    ...(workspace.truncated ? [["Cut off", `the first ${workspace.limits.maxRows} schools only`] as Array<string | number>] : []),
+    [],
+    ["Schools"],
+    [
+      "School",
+      "School code",
+      "Workspace",
+      "Plan",
+      "Plan code",
+      "Subscription",
+      "Period ends",
+      "State",
+      "Grace until",
+      "Monthly amount",
+      "Pupils on roll",
+      "Pupils allowed",
+      "Staff seats filled",
+      "Staff seats allowed",
+      "Recorded in all",
+      "Receipts",
+      "Latest receipt",
+      "Notes",
+    ],
+    ...workspace.schools.map((school) => {
+      const subscription = school.subscription;
+      return [
+        school.schoolName,
+        school.slug,
+        school.schoolStatus === "ACTIVE" ? "Active" : "Paused",
+        subscription ? subscription.planName : "Not on a plan",
+        subscription?.planCode ?? "",
+        subscription?.statusLabel ?? "",
+        subscription?.periodEndsAtLabel ?? "",
+        subscription?.stateLabel ?? "",
+        subscription?.graceEndsAt ? shortDate(subscription.graceEndsAt) : "",
+        subscription?.monthlyAmountLabel ?? "",
+        school.pupilCount,
+        subscription ? subscription.pupilLimit : "no limit",
+        school.staffSeatCount,
+        subscription ? subscription.staffSeatLimit : "no limit",
+        subscription?.recordedTotalLabel ?? "",
+        subscription?.payments.length ?? 0,
+        subscription?.payments[0]?.number ?? "",
+        subscription?.notes ?? "",
+      ] as Array<string | number>;
+    }),
+    [],
+    ["Receipts"],
+    ["Receipt number", "Recorded on", "School", "Amount", "Method", "Reference", "Covers", "Note"],
+    ...receipts.map(({ payment, schoolName }) => [
+      payment.number,
+      payment.recordedAtLabel,
+      schoolName,
+      payment.amountLabel,
+      payment.methodLabel,
+      payment.reference ?? "",
+      payment.coversLabel,
+      payment.note ?? "",
+    ] as Array<string | number>),
+    [],
+    ["Plans"],
+    ["Plan", "Code", "Monthly amount", "Pupils allowed", "Staff seats allowed", "Trial days", "In the catalogue", "Schools on it", "What it includes", "Added on"],
+    ...workspace.plans.map((plan) => [
+      plan.name,
+      plan.code,
+      plan.monthlyAmountLabel,
+      plan.pupilLimit,
+      plan.staffSeatLimit,
+      plan.trialDays,
+      plan.isActive ? "Yes" : "Retired",
+      plan.schoolsOnIt,
+      plan.description ?? "",
+      plan.createdAtLabel,
+    ] as Array<string | number>),
+  ];
+  return rows;
 }
 
 // ── What a school is entitled to, read from its own side ────────────────────────────────
@@ -1468,6 +1586,55 @@ export async function assertPlanAllowsPupils(tx: TransactionClient, schoolId: st
   if (!capacity) return;
   if (capacity.pupilCount + wanted <= capacity.pupilLimit) return;
   throw new PlanLimitError(capacityMessageOf(capacity, wanted));
+}
+
+export type StaffSeatCapacity = { planName: string; staffSeatLimit: number; staffSeatCount: number };
+
+/**
+ * How many staff seats a school's plan allows, and how many are filled.
+ *
+ * `null` when the school has no subscription, for the reason `pupilCapacityOf` gives: a
+ * missing subscription is the platform's omission, and a school must not be stopped from
+ * hiring because an operator has not got round to putting it on a plan.
+ *
+ * Counted on memberships that can sign in (`status = ACTIVE`), so pausing an account frees a
+ * seat — which is the number the ledger screen shows, and the two have to be the same number
+ * or the screen is advertising a limit the write path does not enforce. Invited guardians are
+ * not counted: they hold no seat, cannot sign in, and are not staff.
+ */
+export async function staffSeatCapacityOf(tx: TransactionClient, schoolId: string): Promise<StaffSeatCapacity | null> {
+  const subscription = await tx.schoolSubscription.findUnique({
+    where: { schoolId },
+    select: { plan: { select: { name: true, staffSeatLimit: true } } },
+  });
+  if (!subscription) return null;
+  const staffSeatCount = await tx.schoolMembership.count({ where: { schoolId, status: "ACTIVE" } });
+  return { planName: subscription.plan.name, staffSeatLimit: subscription.plan.staffSeatLimit, staffSeatCount };
+}
+
+/**
+ * The sentence a school gets when its plan's staff seats are full.
+ *
+ * Same shape as the pupil one, and for the same reason: it names the plan, both numbers, and
+ * the two ways out, because "limit reached" leaves a headteacher with a new teacher in the
+ * office and nothing to do about it. Pausing is the staff version of marking a pupil as left,
+ * and it is a thing the school can do itself from **Staff & classes**.
+ */
+export function seatCapacityMessageOf(capacity: StaffSeatCapacity, wanted: number): string {
+  const { planName, staffSeatLimit, staffSeatCount } = capacity;
+  const room = wanted === 1 ? "one more member of staff" : `${wanted} more members of staff`;
+  return (
+    `The ${planName} plan allows ${staffSeatLimit} staff seat${staffSeatLimit === 1 ? "" : "s"} and this school already has ${staffSeatCount} of them filled, ` +
+    `so there is no room for ${room}. Ask the platform team to move the school to a larger plan, or pause the accounts of the staff who have left.`
+  );
+}
+
+/** Refuse a write that would take a school past the staff-seat limit its plan allows. */
+export async function assertPlanAllowsStaffSeats(tx: TransactionClient, schoolId: string, wanted = 1): Promise<void> {
+  const capacity = await staffSeatCapacityOf(tx, schoolId);
+  if (!capacity) return;
+  if (capacity.staffSeatCount + wanted <= capacity.staffSeatLimit) return;
+  throw new PlanLimitError(seatCapacityMessageOf(capacity, wanted));
 }
 
 // ── What this deployment is configured to do ────────────────────────────────────────────

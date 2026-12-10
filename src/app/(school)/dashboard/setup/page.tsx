@@ -4,6 +4,7 @@ import { SchoolSetup } from "@/components/setup/school-setup";
 import { auth } from "@/lib/auth";
 import { requireActiveSchoolContext } from "@/lib/auth/context";
 import { withTenantContext } from "@/lib/tenancy/context";
+import { getSchoolEntitlement } from "@/server/services/subscriptions";
 
 export const metadata: Metadata = { title: "School setup" };
 
@@ -11,7 +12,7 @@ export default async function SchoolSetupPage() {
   const context = await requireActiveSchoolContext(["SCHOOL_ADMIN", "HEADTEACHER"]);
   const session = await auth();
   const data = await withTenantContext(context.schoolId, async (tx) => {
-    const [school, settings, academicYears, classes, subjects, teachers, assignments] = await Promise.all([
+    const [school, settings, academicYears, classes, subjects, teachers, assignments, entitlement] = await Promise.all([
       tx.school.findUnique({ where: { id: context.schoolId }, select: { name: true } }),
       tx.schoolSettings.findUnique({ where: { schoolId: context.schoolId }, select: { address: true, phone: true, motto: true, headteacherName: true, attendanceLockDays: true, absenceAlertsEnabled: true, absenceAlertDays: true } }),
       tx.academicYear.findMany({
@@ -36,13 +37,16 @@ export default async function SchoolSetupPage() {
           academicYear: { select: { name: true, status: true } },
         },
       }),
+      // Read beside the rest rather than after it: the teacher form needs to say how many
+      // seats are left, and a school with no subscription gets `null` and no line at all.
+      getSchoolEntitlement(tx, context.schoolId),
     ]);
-    return { school, settings, academicYears, classes, subjects, teachers, assignments };
+    return { school, settings, academicYears, classes, subjects, teachers, assignments, entitlement };
   });
 
   return (
     <AppShell schoolName={context.schoolName} isDemo={context.isDemo} userName={session?.user?.name || "School user"} roles={context.roles}>
-      <SchoolSetup data={data} />
+      <SchoolSetup data={data} entitlement={data.entitlement} />
     </AppShell>
   );
 }

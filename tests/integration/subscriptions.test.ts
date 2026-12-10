@@ -103,6 +103,7 @@ describe.skipIf(!runSuite)("the platform subscription ledger, driven through the
   let adminPrisma: PrismaClient;
 
   let subscriptionsRoute: typeof import("@/app/api/platform/subscriptions/route");
+  let exportRoute: typeof import("@/app/api/platform/subscriptions/export/route");
   let settingsRoute: typeof import("@/app/api/platform/settings/route");
   let registerRoute: typeof import("@/app/api/schools/register/route");
 
@@ -170,6 +171,7 @@ describe.skipIf(!runSuite)("the platform subscription ledger, driven through the
     // Imported after DATABASE_URL is set: the global client in `@/lib/db/prisma` is built on
     // first use, and a route module pulled in before this would build one against nothing.
     subscriptionsRoute = await import("@/app/api/platform/subscriptions/route");
+    exportRoute = await import("@/app/api/platform/subscriptions/export/route");
     settingsRoute = await import("@/app/api/platform/settings/route");
     registerRoute = await import("@/app/api/schools/register/route");
 
@@ -685,6 +687,94 @@ describe.skipIf(!runSuite)("the platform subscription ledger, driven through the
     const noPlan = await send("put-school-on-plan", { schoolId: schoolTwo.id, planId: "22222222-2222-4222-8222-222222222222" });
     expectStatus(noPlan, 404);
     expect(noPlan.body.error).toBe("That plan is not in the catalogue.");
+  });
+
+  describe("the ledger as one file", () => {
+    /** The download, as text, with the status asserted by the caller. */
+    async function download() {
+      const response = await exportRoute.GET(get("/api/platform/subscriptions/export"));
+      return { status: response.status, headers: response.headers, csv: await response.text() };
+    }
+
+    it("refuses to hand the ledger to anybody who is not the platform", async () => {
+      signOut();
+      const anonymous = await download();
+      expect(anonymous.status).toBe(403);
+      expect(JSON.parse(anonymous.csv || "{}")?.error).toBe("Platform administrator access is required.");
+
+      signInAsPlatform();
+      const forged = await exportRoute.GET(
+        new Request(`${ORIGIN}/api/platform/subscriptions/export`, { method: "GET", headers: { origin: "https://evil.example" } }),
+      );
+      expect(forged.status).toBe(403);
+
+      // Nothing was recorded as downloaded by a caller who never got one.
+      expect(await auditRows("SUBSCRIPTION_LEDGER_EXPORTED")).toHaveLength(0);
+    });
+
+    it("downloads every school, every receipt and every plan in one file", async () => {
+      const { status, headers, csv } = await download();
+      expect(status, `download answered ${status}: ${csv.slice(0, 300)}`).toBe(200);
+      expect(headers.get("content-type")).toMatch(/text\/csv/);
+      expect(headers.get("content-disposition")).toMatch(/attachment; filename="schooldesk-subscriptions-\d{2}-\d{2}-\d{4}\.csv"/);
+      expect(headers.get("cache-control")).toMatch(/no-store/);
+
+      // Three sections, because the three questions have different shapes.
+      expect(csv).toContain('"Schools"');
+      expect(csv).toContain('"Receipts"');
+      expect(csv).toContain('"Plans"');
+
+      // Both schools, one of them not on a plan, and the plan they are on.
+      expect(csv).toContain("Sankore Basic School");
+      expect(csv).toContain("Asante Mampong Basic School");
+      expect(csv).toContain("Starter Plus");
+      expect(csv).toContain("Not on a plan");
+
+      // Every receipt recorded so far, and the honest line about what charged nothing.
+      expect(csv).toContain("SUB-2026-0001");
+      expect(csv).toContain("SUB-2026-0002");
+      expect(csv).toContain("SchoolDesk charged nothing");
+
+      // A file is a thing an operator reads, so it says how it was made and what it holds.
+      expect(csv).toContain("Downloaded by");
+      expect(csv).toContain(String(platform.email));
+      expect(csv).toContain("Owed each month");
+      expect(csv).not.toMatch(/route\.ts|tx\.|prisma|at Object\./i);
+    });
+
+    it("orders the receipts newest first, across every school", async () => {
+      const { csv } = await download();
+      const receiptSection = csv.slice(csv.indexOf('"Receipts"'));
+      const first = receiptSection.indexOf("SUB-2026-0002");
+      const second = receiptSection.indexOf("SUB-2026-0001");
+      // 0002 was recorded after 0001, so it is the one an operator reads first.
+      expect(first).toBeGreaterThan(-1);
+      expect(second).toBeGreaterThan(first);
+    });
+
+    it("records the download, with the counts it holds and no actor missing", async () => {
+      // Compared against the ledger as it is rather than against numbers written into this
+      // test: the steps above record payments, so the count is whatever the ledger holds.
+      const ledger = await workspace();
+      const audit = await auditRows("SUBSCRIPTION_LEDGER_EXPORTED");
+      expect(audit.length).toBeGreaterThan(0);
+      const latest = audit[0];
+      expect(latest?.actorUserId).toBe(platform.id);
+      expect(latest?.entityType).toBe("SubscriptionLedger");
+      expect(latest?.entityId).toBeNull();
+      expect(latest?.details as Json).toMatchObject({
+        source: "platform_subscriptions",
+        plans: ledger.plans.length,
+        schools: ledger.counts.schools,
+        subscribed: ledger.counts.subscribed,
+        payments: ledger.counts.payments,
+      });
+      // One download, one row: the record is written after the file is assembled, so a
+      // download is never counted twice and never misses.
+      const again = await download();
+      expect(again.status).toBe(200);
+      expect(await auditRows("SUBSCRIPTION_LEDGER_EXPORTED")).toHaveLength(audit.length + 1);
+    });
   });
 
   describe("the platform's own settings", () => {

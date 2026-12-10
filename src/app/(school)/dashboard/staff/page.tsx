@@ -5,6 +5,7 @@ import { auth } from "@/lib/auth";
 import { requireActiveSchoolContext } from "@/lib/auth/context";
 import { withTenantContext } from "@/lib/tenancy/context";
 import { getStaffWorkspace, STAFF_ROLES } from "@/server/services/staff";
+import { getSchoolEntitlement } from "@/server/services/subscriptions";
 
 export const metadata: Metadata = { title: "Staff & classes" };
 
@@ -14,13 +15,18 @@ export default async function StaffPage() {
   // route behind it checks again on every write.
   const context = await requireActiveSchoolContext(STAFF_ROLES);
   const session = await auth();
-  const data = await withTenantContext(context.schoolId, (tx) =>
-    getStaffWorkspace({ tx, schoolId: context.schoolId, membershipId: context.membershipId, roles: context.roles }),
+  const [data, entitlement] = await withTenantContext(context.schoolId, (tx) =>
+    Promise.all([
+      getStaffWorkspace({ tx, schoolId: context.schoolId, membershipId: context.membershipId, roles: context.roles }),
+      // Read beside the directory rather than after it: the seat count has to be the same
+      // number the directory is showing, and `null` for a school with no subscription.
+      getSchoolEntitlement(tx, context.schoolId),
+    ]),
   );
 
   return (
     <AppShell schoolName={context.schoolName} isDemo={context.isDemo} userName={session?.user?.name || "School user"} roles={context.roles}>
-      <StaffManager data={data} />
+      <StaffManager data={data} entitlement={entitlement} />
     </AppShell>
   );
 }
