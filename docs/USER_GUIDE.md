@@ -1,13 +1,16 @@
-# SchoolDesk user guide — Phases 1–19
+# SchoolDesk user guide — Phases 1–20
 
 ## School administrator / headteacher
 
 ### Register and sign in
 
 1. Open the SchoolDesk homepage and choose **Get started**.
-2. Enter the school name, administrator name, email, Ghana phone number, password, and privacy consent.
-3. SchoolDesk creates an active school workspace and displays its school code on the sign-in link.
-4. Sign in with the administrator email and password. Use the school code if requested.
+2. Read the line under the form that says which plan you will start on — *You will start on Standard for 30 days. Nothing is charged here; no card details are asked for at any point.* The plan is whatever the platform has put first in its catalogue, and no card or mobile-money detail is asked for at any point in registration.
+3. Enter the school name, administrator name, email, Ghana phone number, password, and privacy consent.
+4. SchoolDesk creates an active school workspace, puts it on that plan as a trial in the same transaction, and displays its school code on the sign-in link.
+5. Sign in with the administrator email and password. Use the school code if requested.
+
+If the platform is not registering new schools at the moment, the form is replaced by a notice rather than refused after you have typed into it: it says registration is closed, quotes the reason the platform published, and gives the support email and phone to be added by hand. There is nothing to retry and nobody is told whether your address is already on the system.
 
 ### Recover a password
 
@@ -217,12 +220,18 @@ Marks are entered one assessment at a time, and a class of forty is forty number
 
 The school overview shows live student, teacher, attendance, and fee totals already present in the database. A new school shows empty states for modules that are not enabled; the overview does not create sample data.
 
+For School Admins and Headteachers it also carries a **Your plan.** panel: the plan this school is on, the date its current period runs to, how many days are left (or how long it has been lapsed, in red), how many pupils and staff seats are in use against the plan's limits, and the latest receipt the platform recorded with the total against the subscription. Every role sees a shorter version of the same fact in the sidebar, so the limit a pupil import will hit is visible before the import is attempted. A school with no subscription at all gets no line rather than a line reading zero: no plan means no limit, not no room.
+
+Nothing on the dashboard is a bill and nothing is charged from it. If the period has lapsed the panel says so and the workspace keeps working until the platform pauses it — SchoolDesk expires nothing on a schedule.
+
 ## Super Admin
 
 1. Create the initial Super Admin through the documented controlled seed process or database bootstrap.
 2. Sign in with that account to open `/platform`.
 3. Open **Schools** to review workspace summaries and activate/suspend school access.
 4. Open **Recorded messages** to hand over anything SchoolDesk could not deliver.
+5. Open **Subscriptions** to keep the catalogue of plans, put a school on one, and record the money that arrived.
+6. Open **Settings** to close or open public registration and to publish the notice and the support contact the registration screen and a paused workspace quote.
 
 ### Hand over a recorded message
 
@@ -234,11 +243,33 @@ Because no delivery provider is connected, everything SchoolDesk wanted to say i
 4. Send it through a channel the school trusts. Where the deployment has no `PASSWORD_RESET_BASE_URL` or `AUTH_URL`, the link is a path (`/reset-password?token=…`) and you must say which address it opens on. A school's announcements and absence alerts carry no link at all — only a recipient and the text — so handing one over means sending that text to that number or address; filter by kind to see one school's messages without the reset links among them.
 5. Every reveal is written to **System activity** against your account, so a handed-over link is always attributable to the person who handed it over.
 
-The current console does not bill schools or calculate platform revenue. It does not show individual student records.
+### Keep the subscription ledger
+
+**Subscriptions** (`/platform/subscriptions`) is the platform's own record of what each school is entitled to and what has been paid. It charges nothing: no payment provider is connected to any SchoolDesk deployment, and the screen says so above the first button. A payment here is the record of money that moved elsewhere — a bank transfer, a mobile-money payment taken on a phone, cash in an office.
+
+1. Read the top of the screen first: how many schools are on a plan, how many are on trial, past due, cancelled or lapsed, how much the platform is owed each month, how much of that is on trial and therefore not owed yet, and what has been recorded this year and in all.
+2. **Add a plan** to the catalogue with its code, name, monthly amount, pupil limit, staff-seat limit, trial days and a sort order. The code is what the ledger and the activity log quote, it cannot be reused, and a plan is never deleted — retiring one deactivates it, and the schools already on it keep the terms they were given until their next period.
+3. **Put a school on a plan** (or move it) and state the dates: when it started, when the current period ends, and a grace date if you are giving one. Leave the period end empty and the school runs for the plan's trial days from its start date. A grace date only ever extends, and a subscription with no stated period end is not the same as one that has expired.
+4. **Record a payment** with the amount, the method, the reference the bank or the phone gave you, and the period it covers. The receipt number is written by SchoolDesk — `SUB-2026-0002`, sequenced per year from the receipts already stored — and cannot be edited or deleted afterwards, so a receipt entered wrong is corrected by another receipt and a note. Recording one moves the period to the later of the two dates, turns a trial or a past-due subscription active, and clears a grace the new period now covers; it never resurrects a cancelled subscription, and it never works out the period by dividing the amount by the monthly figure.
+5. Every one of those actions is written to **System activity** in words — which field moved from what to what, the money in cedis, the dates as the screen writes them — so the ledger can be argued about later from the log rather than from memory.
+
+Pupil limits are enforced: a school at its plan's limit cannot add one more pupil, and the importer's *preview* says so before the import runs. Staff-seat limits are counted and shown on the ledger and on the school's dashboard but are not yet enforced, so a seat limit is a number to act on rather than a wall. Nothing expires by itself — there is no scheduler — so a lapsed period is something you read on this screen and then act on, in **Schools**, by pausing the workspace.
+
+### Close or open registration, and publish the support contact
+
+**Settings** (`/platform/settings`) holds four rows and reports what this deployment actually does.
+
+1. **Registration open** closes or opens the public registration form without a deployment. Closed, the form is replaced by a notice — a refused form is worse than no form — and the API refuses with the same sentence. A value that is not recognised is treated as *open*, and the screen tells you when the stored value is one it did not understand, because a typo must not lock the front door.
+2. **Notice on the registration screen** is quoted on that notice and on the open form: the ordinary way to say which region you are onboarding, or what a school should have ready.
+3. **Support email** and **Support phone** are what a closed registration, and a paused school workspace, tell people to use. The phone is stored as it is dialled internationally and shown as it is spoken locally, so `0302 000 000` becomes a working `tel:` link and still reads as `0302 000 000` on the page.
+4. Below the form the screen reports whether a notification provider and a payment provider are configured and how messages leave this deployment — *record-only*, *webhook*, *database* or *external*. Those are facts about the environment, shown as booleans and one word: no key, secret or connection string is ever sent to a browser.
+5. Saving writes every change to **System activity** with the old and new values, and a save that changes nothing is refused rather than logged.
+
+The console still does not bill anybody, generate an invoice, or chase a lapsed subscription, and it does not show individual student records.
 
 ## Bursar / accountant
 
-The dashboard is finance-scoped: it shows recorded school-fee totals, discounts applied, outstanding invoices, and recent payments. Use **School fees** to manage fee structures, generate invoices, apply a discount or waiver with a reason, search balances, record verified cash/MoMo/bank-transfer payments, and reverse a wrongly entered receipt. Use **Invoice CSV** and **Receipt CSV** in the page header for the termly bookkeeping file, filtered by term when needed. It does not show attendance or academic-result information. **Staff & classes** is open to you as a read-only directory of who works at the school and what they teach, without colleagues' contact details or any account control. **Calendar** is open to you too, read-only: when the school is closed, what is in exam week, and when the next PTA meeting is. Reversals correct the school's own record — money is never moved by SchoolDesk. Payment-provider verification, provider-backed refunds, and online checkout are not enabled.
+The dashboard is finance-scoped: it shows recorded school-fee totals, discounts applied, outstanding invoices, and recent payments. Use **School fees** to manage fee structures, generate invoices, apply a discount or waiver with a reason, search balances, record verified cash/MoMo/bank-transfer payments, and reverse a wrongly entered receipt. Use **Invoice CSV** and **Receipt CSV** in the page header for the termly bookkeeping file, filtered by term when needed. It does not show attendance or academic-result information. What the school owes *SchoolDesk* is not on this screen and is not yours to record: the platform keeps that ledger, and your dashboard's **Your plan.** panel is the read-only view of it. **Staff & classes** is open to you as a read-only directory of who works at the school and what they teach, without colleagues' contact details or any account control. **Calendar** is open to you too, read-only: when the school is closed, what is in exam week, and when the next PTA meeting is. Reversals correct the school's own record — money is never moved by SchoolDesk. Payment-provider verification, provider-backed refunds, and online checkout are not enabled.
 
 ## Teacher
 
@@ -252,4 +283,4 @@ A school can now record an announcement for its guardians, and an absence alert 
 
 ## Demo data
 
-Demo records are marked with a **Demo data** badge. They are illustrative, not a real school's records. Seeded payment rows are fictional; no money moved, and no SMS or WhatsApp messages were sent. The demo workspace has absence alerts switched on with a three-day threshold, three pupils on Basic 3 A's follow-up list and one on Basic 4 A's, and 25 guardian contacts with phone numbers, so publishing an announcement or recording alerts on the preview produces real rows to look at — recorded, never sent. It also arrives with a year's **Calendar**: 17 events across the Michaelmas, Lent and Whitsun terms, of which seven whole-school public holidays fall inside the running Michaelmas term (so the days-closed panel has something to say), one excursion belongs to Basic 3 A alone, three events carry a clock time, and one staff day sits in the Christmas vacation inside no term at all. None of it is sent anywhere, and none of it touches the registers: a holiday on the calendar does not excuse an unmarked register, it only tells the school how many days it was closed.
+Demo records are marked with a **Demo data** badge. They are illustrative, not a real school's records. Seeded payment rows are fictional; no money moved, and no SMS or WhatsApp messages were sent. The demo workspace arrives on a plan — `Standard`, GH₵850.00 a month, 600 pupils and 10 staff seats, active to 1 March 2027 — with one bank-transfer receipt behind it (`SUB-2026-0001`, GH₵5,100.00, reference `GTB/2026/090841`), so the ledger screen and the dashboard's **Your plan.** panel have a period, a total and a receipt to show instead of an empty state. That receipt is as fictional as the school's own: no money moved. The demo workspace has absence alerts switched on with a three-day threshold, three pupils on Basic 3 A's follow-up list and one on Basic 4 A's, and 25 guardian contacts with phone numbers, so publishing an announcement or recording alerts on the preview produces real rows to look at — recorded, never sent. It also arrives with a year's **Calendar**: 17 events across the Michaelmas, Lent and Whitsun terms, of which seven whole-school public holidays fall inside the running Michaelmas term (so the days-closed panel has something to say), one excursion belongs to Basic 3 A alone, three events carry a clock time, and one staff day sits in the Christmas vacation inside no term at all. None of it is sent anywhere, and none of it touches the registers: a holiday on the calendar does not excuse an unmarked register, it only tells the school how many days it was closed.
