@@ -132,6 +132,15 @@ export function censusSql(): string {
       (SELECT count(*)::text FROM "SchoolClass" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "classes",
       (SELECT count(*)::text FROM "Subject" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "subjects",
       (SELECT count(*)::text FROM "CalendarEvent" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "calendarEvents",
+      -- The plan is counted by reserved id block rather than by school, for the reason the
+      -- accounts are: a plan belongs to the platform, so a whole-table count would measure
+      -- whatever else an operator has added to the catalogue and a replace could then never
+      -- census clean.
+      (SELECT count(*)::text FROM "SubscriptionPlan" WHERE "id"::text LIKE '5eed%') AS "subscriptionPlans",
+      (SELECT count(*)::text FROM "SchoolSubscription" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "subscriptions",
+      (SELECT coalesce((SELECT sub."status"::text FROM "SchoolSubscription" sub WHERE sub."schoolId" IN (SELECT "id" FROM s) LIMIT 1), '')) AS "subscriptionStatus",
+      (SELECT count(*)::text FROM "SubscriptionPayment" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "subscriptionPayments",
+      (SELECT coalesce(sum("amount"), 0)::text FROM "SubscriptionPayment" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "subscriptionCollected",
       (SELECT coalesce(sum("totalAmount"), 0)::text FROM "StudentInvoice" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "billed",
       (SELECT coalesce(sum("discountAmount"), 0)::text FROM "StudentInvoice" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "waived",
       (SELECT coalesce(sum("amountPaid"), 0)::text FROM "StudentInvoice" WHERE "schoolId" IN (SELECT "id" FROM s)) AS "collected",

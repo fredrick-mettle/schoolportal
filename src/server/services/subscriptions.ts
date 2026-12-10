@@ -1087,9 +1087,13 @@ export async function updatePlan(
   // they are entitled to at their next period.
   const affectsTerms = changes.some((change) => /^(monthly amount|pupil limit|staff seats|trial days) /.test(change));
   const onIt = plan._count.subscriptions;
+  // Singular and plural, because "the 1 school on it keep what they were given" is a sentence
+  // an operator reads twice and then stops trusting the rest of the screen.
   const reach =
     onIt > 0 && affectsTerms
-      ? ` The ${onIt} school${onIt === 1 ? "" : "s"} on it keep what they were given until their next period.`
+      ? onIt === 1
+        ? " The 1 school on it keeps what it was given until its next period."
+        : ` The ${onIt} schools on it keep what they were given until their next period.`
       : "";
   return { planId: updated.id, message: `${updated.name} was updated: ${changes.join(", ")}.${reach}` };
 }
@@ -1178,9 +1182,21 @@ export async function putSchoolOnPlan(
     input.startedAt === undefined
       ? (existing ? dateKeyFromDate(existing.startedAt) : null) ?? accraDateKey()
       : dateKeyOf(input.startedAt, "the start date");
+  /**
+   * The period end: what the operator sent, else what is stored, else the plan's own trial
+   * length from the start date.
+   *
+   * That last case is why this is not simply `?? startedAt`. A subscription written with no
+   * dates is one an operator expects to run, and a period ending on the day it was written has
+   * already run out: the school would be lapsed before anybody had told it anything.
+   * `trialDays` is the only period length a plan states, so it is the one used — the same
+   * number `subscribeNewSchool` gives a school that registers itself, which keeps the two ways
+   * a subscription starts in agreement. The reply quotes the resulting state ("30 days left"),
+   * so the operator is told the period they just made rather than left to work it out.
+   */
   const currentPeriodEndsAt =
     input.currentPeriodEndsAt === undefined
-      ? (existing ? dateKeyFromDate(existing.currentPeriodEndsAt) : null) ?? startedAt
+      ? (existing ? dateKeyFromDate(existing.currentPeriodEndsAt) : null) ?? shiftDays(startedAt, plan.trialDays)
       : dateKeyOf(input.currentPeriodEndsAt, "the period end date");
   if (currentPeriodEndsAt < startedAt) {
     throw new SubscriptionActionError(
@@ -1499,7 +1515,14 @@ export type PlatformSettingsView = PublicPlatformSettings & {
   deployment: ReturnType<typeof deploymentFacts>;
 };
 
-const SETTING_LABELS: Record<PlatformSettingKey, string> = {
+/**
+ * The four settings in the words the screen uses for them.
+ *
+ * Exported because a refusal has to name the field the operator got wrong, and a key is not a
+ * name anybody reads: "Check the REGISTRATION_NOTICE" is a sentence about a column, while
+ * "Check the notice on the registration screen" is a sentence about the form in front of them.
+ */
+export const PLATFORM_SETTING_LABELS: Record<PlatformSettingKey, string> = {
   REGISTRATION_OPEN: "Public registration",
   REGISTRATION_NOTICE: "Notice on the registration screen",
   SUPPORT_EMAIL: "Support email",
@@ -1530,7 +1553,7 @@ export async function getPlatformSettings(tx: TransactionClient): Promise<Platfo
     supportLine: supportLineOf({ supportEmail, supportPhone }),
     rows: PLATFORM_SETTING_KEYS.map((key) => ({
       key,
-      label: SETTING_LABELS[key],
+      label: PLATFORM_SETTING_LABELS[key],
       value: valueOf(key),
       help: PLATFORM_SETTING_HELP[key],
       storedAtLabel: byKey.get(key)

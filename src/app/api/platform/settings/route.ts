@@ -5,10 +5,12 @@ import { isSameOriginRequest } from "@/lib/auth/origin";
 import { withPlatformContext } from "@/lib/tenancy/context";
 import {
   PLATFORM_SETTING_KEYS,
+  PLATFORM_SETTING_LABELS,
   SETTING_VALUE_MAX,
   SubscriptionActionError,
   getPlatformSettings,
   updatePlatformSettings,
+  type PlatformSettingKey,
 } from "@/server/services/subscriptions";
 
 export const runtime = "nodejs";
@@ -44,6 +46,20 @@ const settingsSchema = z.object({
     .optional(),
 });
 
+/**
+ * The field a refusal names, in the words the screen uses for it.
+ *
+ * A key is not a name anybody reads, so "Check the REGISTRATION_NOTICE" is a sentence about a
+ * column while "Check the notice on the registration screen" is a sentence about the form in
+ * front of the operator. Anything that is not one of the four keys — a body that was not an
+ * object at all — is the form as a whole.
+ */
+function fieldOf(key: unknown): string {
+  if (typeof key !== "string" || !(PLATFORM_SETTING_KEYS as readonly string[]).includes(key)) return "the form";
+  const label = PLATFORM_SETTING_LABELS[key as PlatformSettingKey];
+  return `the ${label.charAt(0).toLowerCase()}${label.slice(1)}`;
+}
+
 async function platformSession() {
   const session = await auth();
   if (!session?.user?.id || !session.user.isPlatformAdmin || session.user.mustChangePassword) return null;
@@ -76,7 +92,7 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return NextResponse.json(
-      { error: `Check ${issue?.path.join(".") || "the form"}: ${issue?.message ?? "something is missing or too long."}` },
+      { error: `Check ${fieldOf(issue?.path[0])}: ${issue?.message ?? "something is missing or too long."}` },
       { status: 400 },
     );
   }
