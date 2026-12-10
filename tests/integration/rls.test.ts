@@ -922,4 +922,301 @@ describe("PostgreSQL tenant isolation policies", () => {
       await db.close();
     }
   });
+
+  // ── Phase 20: what a school is entitled to, and who may say so ────────────────────────
+
+  const planOne = "61616161-6161-4661-8661-616161616161";
+  const planTwo = "62626262-6262-4662-8662-626262626262";
+  const planRetired = "63636363-6363-4663-8663-636363636363";
+  const subscriptionOne = "64646464-6464-4664-8664-646464646464";
+  const subscriptionTwo = "65656565-6565-4665-8665-656565656565";
+  const paymentOne = "66666666-6666-4666-8666-666666666666";
+  const paymentTwo = "67676767-6767-4667-8667-676767676767";
+
+  /**
+   * Two schools on two different plans, a third plan nobody is on and one the platform has
+   * retired, and one recorded payment each. Written as the superuser, because the point of
+   * every test below is what the runtime role may then see and do.
+   */
+  async function seedLedger(db: PGlite) {
+    await db.exec(`
+      INSERT INTO "SubscriptionPlan" ("id", "code", "name", "monthlyAmount", "pupilLimit", "staffSeatLimit", "trialDays", "sortOrder", "isActive", "createdAt", "updatedAt") VALUES
+        ('${planOne}', 'BASIC', 'Basic', 400.00, 200, 5, 30, 1, true, now(), now()),
+        ('${planTwo}', 'STANDARD', 'Standard', 850.00, 600, 10, 30, 2, true, now(), now()),
+        ('${planRetired}', 'LEGACY', 'Legacy', 250.00, 100, 4, 0, 0, false, now(), now());
+      INSERT INTO "SchoolSubscription" ("id", "schoolId", "planId", "status", "startedAt", "currentPeriodEndsAt", "graceEndsAt", "createdAt", "updatedAt") VALUES
+        ('${subscriptionOne}', '${schoolOne}', '${planOne}', 'ACTIVE', '2026-09-01', '2027-03-01', NULL, now(), now()),
+        ('${subscriptionTwo}', '${schoolTwo}', '${planTwo}', 'TRIAL', '2026-11-01', '2026-12-01', NULL, now(), now());
+      INSERT INTO "SubscriptionPayment" ("id", "subscriptionId", "schoolId", "number", "amount", "method", "coversFrom", "coversTo", "recordedAt", "createdAt", "updatedAt") VALUES
+        ('${paymentOne}', '${subscriptionOne}', '${schoolOne}', 'SUB-2026-0001', 2400.00, 'BANK_TRANSFER', '2026-09-01', '2027-03-01', now(), now(), now()),
+        ('${paymentTwo}', '${subscriptionTwo}', '${schoolTwo}', 'SUB-2026-0002', 850.00, 'MOBILE_MONEY', '2026-11-01', '2026-12-01', now(), now(), now());
+    `);
+  }
+
+  it("keeps a school's entitlement inside that school, and out of its own hands", async () => {
+    const db = await createMigratedDatabase();
+    try {
+      await seedLedger(db);
+
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+
+      // Its own subscription and its own payments, and nobody else's.
+      const subscriptions = await db.query<{ id: string }>(`SELECT "id" FROM "SchoolSubscription" ORDER BY "id"`);
+      expect(subscriptions.rows.map((row) => row.id)).toEqual([subscriptionOne]);
+      const payments = await db.query<{ number: string }>(`SELECT "number" FROM "SubscriptionPayment" ORDER BY "number"`);
+      expect(payments.rows.map((row) => row.number)).toEqual(["SUB-2026-0001"]);
+
+      // The plan it is on is readable — without it "200 pupils allowed" cannot be rendered
+      // on the school's own screen — but the catalogue is not: the other school's plan and
+      // the retired one are the price list, and a school sees the plan it has.
+      const plans = await db.query<{ code: string }>(`SELECT "code" FROM "SubscriptionPlan" ORDER BY "code"`);
+      expect(plans.rows.map((row) => row.code)).toEqual(["BASIC"]);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // A school may not extend its own period, which is the whole reason the write policies
+      // are the platform's alone. Nothing raises: an UPDATE with no USING policy for this
+      // caller matches no row it is allowed to write, so it changes nothing and says nothing.
+      // That silence is why the assertion reads the row back rather than waiting for a
+      // refusal — a school that thinks it gave itself five more years must be able to see
+      // that it did not.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      const attempted = await db.exec(`UPDATE "SchoolSubscription" SET "currentPeriodEndsAt" = '2030-01-01' WHERE "id" = '${subscriptionOne}'`);
+      expect(attempted[0]?.affectedRows).toBe(0);
+      const unchanged = await db.query<{ ends: string }>(`SELECT to_char("currentPeriodEndsAt", 'YYYY-MM-DD') AS ends FROM "SchoolSubscription" WHERE "id" = '${subscriptionOne}'`);
+      expect(unchanged.rows[0]?.ends).toBe("2027-03-01");
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // Nor record a payment for itself: money it says arrived is not money that arrived.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await expect(
+        db.exec(`
+          INSERT INTO "SubscriptionPayment" ("id", "subscriptionId", "schoolId", "number", "amount", "method", "coversFrom", "coversTo", "createdAt", "updatedAt")
+          VALUES ('68686868-6868-4668-8668-686868686868', '${subscriptionOne}', '${schoolOne}', 'SUB-2026-0003', 999.00, 'CASH', '2027-03-01', '2027-09-01', now(), now());
+        `),
+      ).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // A delete is refused quietly rather than loudly: with no USING policy for DELETE the
+      // statement matches no row this caller may see, so the ledger is untouched. The
+      // trigger that also blocks deletes never even fires, and does not need to.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+      await db.exec(`DELETE FROM "SubscriptionPayment"`);
+      const stillThere = await db.query<{ count: bigint }>(`SELECT count(*)::bigint AS count FROM "SubscriptionPayment"`);
+      expect(Number(stillThere.rows[0]?.count)).toBe(1);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // A verified platform context sees every school's entitlement and may write it.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.is_platform_admin', 'true', true);`);
+      const everything = await db.query<{ id: string }>(`SELECT "id" FROM "SchoolSubscription" ORDER BY "id"`);
+      expect(everything.rows.map((row) => row.id)).toEqual([subscriptionOne, subscriptionTwo]);
+      const catalogue = await db.query<{ code: string }>(`SELECT "code" FROM "SubscriptionPlan" ORDER BY "code"`);
+      expect(catalogue.rows.map((row) => row.code)).toEqual(["BASIC", "LEGACY", "STANDARD"]);
+      await db.exec(`UPDATE "SchoolSubscription" SET "status" = 'ACTIVE' WHERE "id" = '${subscriptionTwo}'`);
+      const moved = await db.query<{ status: string }>(`SELECT "status"::text FROM "SchoolSubscription" WHERE "id" = '${subscriptionTwo}'`);
+      expect(moved.rows[0]?.status).toBe("ACTIVE");
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("lets a school being registered read the active plans and write only its own trial", async () => {
+    const db = await createMigratedDatabase();
+    try {
+      // Plans only. A school being registered has no subscription yet — that is the whole
+      // point of the transaction it is in — so the ledger the other tests seed would leave
+      // this one unable to make its first write at all.
+      await db.exec(`
+        INSERT INTO "SubscriptionPlan" ("id", "code", "name", "monthlyAmount", "pupilLimit", "staffSeatLimit", "trialDays", "sortOrder", "isActive", "createdAt", "updatedAt") VALUES
+          ('${planOne}', 'BASIC', 'Basic', 400.00, 200, 5, 30, 1, true, now(), now()),
+          ('${planTwo}', 'STANDARD', 'Standard', 850.00, 600, 10, 30, 2, true, now(), now()),
+          ('${planRetired}', 'LEGACY', 'Legacy', 250.00, 100, 4, 0, 0, false, now(), now());
+      `);
+
+      // The registration context is the one caller with no account and no subscription, and
+      // it is the caller `subscribeNewSchool` writes through.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.registering_school', 'true', true); SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+
+      // Active plans only: what a plan the platform has retired said is not a fact a new
+      // caller needs, and a school must not be started on one.
+      const plans = await db.query<{ code: string }>(`SELECT "code" FROM "SubscriptionPlan" ORDER BY "code"`);
+      expect(plans.rows.map((row) => row.code)).toEqual(["BASIC", "STANDARD"]);
+
+      // Its own trial, for the school it is in the middle of creating.
+      await db.exec(`
+        INSERT INTO "SchoolSubscription" ("id", "schoolId", "planId", "status", "startedAt", "currentPeriodEndsAt", "createdAt", "updatedAt")
+        VALUES ('${subscriptionOne}', '${schoolOne}', '${planOne}', 'TRIAL', '2026-12-01', '2026-12-31', now(), now());
+      `);
+      const written = await db.query<{ status: string }>(`SELECT "status"::text FROM "SchoolSubscription" WHERE "id" = '${subscriptionOne}'`);
+      expect(written.rows[0]?.status).toBe("TRIAL");
+
+      // But not a payment against it. Asserted inside the same transaction, so the
+      // subscription the payment points at exists and the refusal can only be the policy's.
+      await expect(
+        db.exec(`
+          INSERT INTO "SubscriptionPayment" ("id", "subscriptionId", "schoolId", "number", "amount", "method", "coversFrom", "coversTo", "createdAt", "updatedAt")
+          VALUES ('${paymentOne}', '${subscriptionOne}', '${schoolOne}', 'SUB-2026-0001', 400.00, 'CASH', '2026-12-01', '2027-01-01', now(), now());
+        `),
+      ).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // The same caller may not choose ACTIVE, and may not write a row for another school: a
+      // school created by somebody with no account is not somebody who gets to set its own
+      // terms, or anybody else's.
+      for (const attempt of [
+        `INSERT INTO "SchoolSubscription" ("id", "schoolId", "planId", "status", "startedAt", "currentPeriodEndsAt", "createdAt", "updatedAt")
+         VALUES ('${subscriptionOne}', '${schoolOne}', '${planOne}', 'ACTIVE', '2026-12-01', '2030-12-31', now(), now())`,
+        `INSERT INTO "SchoolSubscription" ("id", "schoolId", "planId", "status", "startedAt", "currentPeriodEndsAt", "createdAt", "updatedAt")
+         VALUES ('${subscriptionTwo}', '${schoolTwo}', '${planOne}', 'TRIAL', '2026-12-01', '2026-12-31', now(), now())`,
+      ]) {
+        await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.registering_school', 'true', true); SELECT set_config('app.current_school_id', '${schoolOne}', true);`);
+        await expect(db.exec(attempt)).rejects.toThrow(/row-level security/);
+        await db.exec("ROLLBACK; RESET ROLE;");
+      }
+
+      // And a plain tenant gets the plan it is on and nothing else: the catalogue is reached
+      // through a subscription that exists, so before the platform puts a school on one it
+      // sees no plan at all, and afterwards exactly one — never the price list.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolTwo}', true);`);
+      const beforeAnyPlan = await db.query<{ code: string }>(`SELECT "code" FROM "SubscriptionPlan" ORDER BY "code"`);
+      expect(beforeAnyPlan.rows).toEqual([]);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      await db.exec(`
+        INSERT INTO "SchoolSubscription" ("id", "schoolId", "planId", "status", "startedAt", "currentPeriodEndsAt", "createdAt", "updatedAt")
+        VALUES ('${subscriptionTwo}', '${schoolTwo}', '${planTwo}', 'ACTIVE', '2026-09-01', '2027-03-01', now(), now());
+      `);
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.current_school_id', '${schoolTwo}', true);`);
+      const ownPlanOnly = await db.query<{ code: string }>(`SELECT "code" FROM "SubscriptionPlan" ORDER BY "code"`);
+      expect(ownPlanOnly.rows.map((row) => row.code)).toEqual(["STANDARD"]);
+      await db.exec("ROLLBACK; RESET ROLE;");
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("publishes the four platform settings to everybody and lets only the platform write them", async () => {
+    const db = await createMigratedDatabase();
+    try {
+      await db.exec(`
+        INSERT INTO "PlatformSetting" ("key", "value", "createdAt", "updatedAt") VALUES
+          ('REGISTRATION_OPEN', 'true', now(), now()),
+          ('REGISTRATION_NOTICE', 'Onboarding Greater Accra first.', now(), now()),
+          ('SUPPORT_EMAIL', 'support@example.com', now(), now()),
+          ('SUPPORT_PHONE', '+233302000000', now(), now());
+      `);
+
+      // A signed-out caller has no tenant and no platform context, and still has to be able
+      // to read why registration is closed and whom to call.
+      await db.exec("SET ROLE schooldesk_runtime; BEGIN;");
+      const published = await db.query<{ key: string }>(`SELECT "key"::text FROM "PlatformSetting" ORDER BY "key"`);
+      expect(published.rows.map((row) => row.key)).toEqual(["REGISTRATION_NOTICE", "REGISTRATION_OPEN", "SUPPORT_EMAIL", "SUPPORT_PHONE"]);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // That same caller may not close registration for everybody else. As above, the
+      // UPDATE matches no row it may write and so changes nothing, which is asserted by
+      // reading the value back rather than by waiting for a refusal.
+      await db.exec("SET ROLE schooldesk_runtime; BEGIN;");
+      const refused = await db.exec(`UPDATE "PlatformSetting" SET "value" = 'false' WHERE "key" = 'REGISTRATION_OPEN'`);
+      expect(refused[0]?.affectedRows).toBe(0);
+      const stillOpen = await db.query<{ value: string }>(`SELECT "value" FROM "PlatformSetting" WHERE "key" = 'REGISTRATION_OPEN'`);
+      expect(stillOpen.rows[0]?.value).toBe("true");
+      await db.exec("ROLLBACK; RESET ROLE;");
+      await db.exec("SET ROLE schooldesk_runtime; BEGIN;");
+      await expect(db.exec(`INSERT INTO "PlatformSetting" ("key", "value", "updatedAt") VALUES ('SUPPORT_PHONE', '0244000000', now())`)).rejects.toThrow(/row-level security/);
+      await db.exec("ROLLBACK; RESET ROLE;");
+      await db.exec("SET ROLE schooldesk_runtime; BEGIN;");
+      await db.exec(`DELETE FROM "PlatformSetting"`);
+      const kept = await db.query<{ count: bigint }>(`SELECT count(*)::bigint AS count FROM "PlatformSetting"`);
+      expect(Number(kept.rows[0]?.count)).toBe(4);
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // A verified platform context writes all four.
+      await db.exec(`SET ROLE schooldesk_runtime; BEGIN; SELECT set_config('app.is_platform_admin', 'true', true);`);
+      await db.exec(`UPDATE "PlatformSetting" SET "value" = 'false' WHERE "key" = 'REGISTRATION_OPEN'`);
+      const closed = await db.query<{ value: string }>(`SELECT "value" FROM "PlatformSetting" WHERE "key" = 'REGISTRATION_OPEN'`);
+      expect(closed.rows[0]?.value).toBe("false");
+      await db.exec("ROLLBACK; RESET ROLE;");
+
+      // A fifth key is refused by the enum before the publicity CHECK is even reached, which
+      // is the point of having both: the public-read policy above admits every row of this
+      // table to a signed-out caller, so a secret can never live here.
+      await expect(
+        db.exec(`INSERT INTO "PlatformSetting" ("key", "value", "updatedAt") VALUES ('NOTIFICATION_SECRET', 'hunter2', now())`),
+      ).rejects.toThrow(/invalid input value for enum/i);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("enforces what a subscription and its recorded payments may claim", async () => {
+    const db = await createMigratedDatabase();
+    try {
+      await seedLedger(db);
+
+      // A grace is time given while a payment is on its way, so it extends a period rather
+      // than shortening it — and a period cannot end before it started.
+      await expect(
+        db.exec(`UPDATE "SchoolSubscription" SET "graceEndsAt" = '2027-01-01' WHERE "id" = '${subscriptionOne}'`),
+      ).rejects.toThrow(/SchoolSubscription_grace_extends_period_check/);
+      await expect(
+        db.exec(`UPDATE "SchoolSubscription" SET "currentPeriodEndsAt" = '2026-08-01' WHERE "id" = '${subscriptionOne}'`),
+      ).rejects.toThrow(/SchoolSubscription_period_after_start_check/);
+
+      // Money that arrived is a positive amount, quoted by a number in the ledger's shape,
+      // covering a period that runs forwards.
+      const paymentColumns = `"id", "subscriptionId", "schoolId", "number", "amount", "method", "coversFrom", "coversTo", "createdAt", "updatedAt"`;
+      await expect(
+        db.exec(`
+          INSERT INTO "SubscriptionPayment" (${paymentColumns})
+          VALUES ('6d6d6d6d-6d6d-466d-866d-6d6d6d6d6d6d', '${subscriptionOne}', '${schoolOne}', 'SUB-2026-0005', -400.00, 'CASH', '2027-03-01', '2027-09-01', now(), now());
+        `),
+      ).rejects.toThrow(/SubscriptionPayment_amount_check/);
+      await expect(
+        db.exec(`
+          INSERT INTO "SubscriptionPayment" (${paymentColumns})
+          VALUES ('6e6e6e6e-6e6e-466e-866e-6e6e6e6e6e6e', '${subscriptionOne}', '${schoolOne}', 'RCPT-7', 400.00, 'CASH', '2027-03-01', '2027-09-01', now(), now());
+        `),
+      ).rejects.toThrow(/SubscriptionPayment_number_shape_check/);
+      await expect(
+        db.exec(`
+          INSERT INTO "SubscriptionPayment" (${paymentColumns})
+          VALUES ('6f6f6f6f-6f6f-466f-866f-6f6f6f6f6f6f', '${subscriptionOne}', '${schoolOne}', 'SUB-2026-0006', 400.00, 'CASH', '2027-09-01', '2027-03-01', now(), now());
+        `),
+      ).rejects.toThrow(/SubscriptionPayment_covers_a_period_check/);
+
+      // A code is quoted by the ledger and the activity log, so it is stored in the one
+      // shape it is quoted in.
+      await expect(
+        db.exec(`
+          INSERT INTO "SubscriptionPlan" ("id", "code", "name", "pupilLimit", "staffSeatLimit", "createdAt", "updatedAt")
+          VALUES ('70707070-7070-4670-8670-707070707070', 'starter', 'Starter', 50, 3, now(), now());
+        `),
+      ).rejects.toThrow(/SubscriptionPlan_code_shape_check/);
+
+      // The note is the only column written later: a payment is a record of what was said
+      // when the money arrived, and correcting it would change the past.
+      await expect(
+        db.exec(`UPDATE "SubscriptionPayment" SET "amount" = 1.00 WHERE "id" = '${paymentOne}'`),
+      ).rejects.toThrow(/cannot be edited/);
+      await expect(
+        db.exec(`UPDATE "SubscriptionPayment" SET "coversTo" = '2030-01-01' WHERE "id" = '${paymentOne}'`),
+      ).rejects.toThrow(/cannot be edited/);
+      await expect(
+        db.exec(`DELETE FROM "SubscriptionPayment" WHERE "id" = '${paymentOne}'`),
+      ).rejects.toThrow(/cannot be deleted/);
+      await db.exec(`UPDATE "SubscriptionPayment" SET "note" = 'Cheque cleared on the 14th.' WHERE "id" = '${paymentOne}'`);
+      const noted = await db.query<{ note: string | null }>(`SELECT "note" FROM "SubscriptionPayment" WHERE "id" = '${paymentOne}'`);
+      expect(noted.rows[0]?.note).toBe("Cheque cleared on the 14th.");
+
+      // A plan with schools on it is retired, never removed: the payments recorded against
+      // it quote it, and a ledger that names a plan nobody can find is a ledger with a hole.
+      await expect(db.exec(`DELETE FROM "SubscriptionPlan" WHERE "id" = '${planOne}'`)).rejects.toThrow(/SchoolSubscription_planId_fkey/);
+      await db.exec(`DELETE FROM "SubscriptionPlan" WHERE "id" = '${planRetired}'`);
+      const left = await db.query<{ code: string }>(`SELECT "code" FROM "SubscriptionPlan" ORDER BY "code"`);
+      expect(left.rows.map((row) => row.code)).toEqual(["BASIC", "STANDARD"]);
+    } finally {
+      await db.close();
+    }
+  });
 });

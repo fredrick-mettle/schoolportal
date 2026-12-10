@@ -6,6 +6,8 @@ import { normalizeGhanaPhone } from "@/lib/phone";
 import { isSameOriginRequest } from "@/lib/auth/origin";
 import { recordFailedAttempt, isRateLimited } from "@/lib/auth/rate-limit";
 import { withSchoolRegistration } from "@/lib/tenancy/context";
+import { registrationGate } from "@/server/services/platform-settings";
+import { subscribeNewSchool } from "@/server/services/subscriptions";
 
 export const runtime = "nodejs";
 
@@ -31,6 +33,24 @@ function slugFromName(name: string) {
 
 export async function POST(request: Request) {
   if (!isSameOriginRequest(request)) return NextResponse.json({ error: "Cross-origin requests are not allowed." }, { status: 403 });
+
+  /**
+   * The platform's own switch, consulted before anything this request costs.
+   *
+   * Before the rate limiter and before the password hash: a closed registration is an
+   * answer, not a failure, and charging an attempt against somebody's allowance — or
+   * running bcrypt for a request that was never going to be written — would make the
+   * platform's decision look like a refusal of theirs. The notice and the support contact
+   * go with the refusal so the answer says what to do next.
+   */
+  const gate = await registrationGate();
+  if (!gate.open) {
+    return NextResponse.json(
+      { error: gate.message ?? "Registration is closed on this platform.", notice: gate.settings.notice, supportLine: gate.settings.supportLine },
+      { status: 403 },
+    );
+  }
+
   const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
   const rateKey = `school-register:${forwarded}`;
 
@@ -101,12 +121,23 @@ export async function POST(request: Request) {
         },
       });
 
-      return { schoolName: school.name, schoolCode: school.slug };
+      // The trial is written by the same transaction as the school, so there is no moment
+      // in which a workspace exists with no entitlement — the gap a new school would feel
+      // as "the platform has not turned anything on for us yet".
+      const subscription = await subscribeNewSchool(tx, { schoolId: school.id, schoolName: school.name });
+
+      return { schoolName: school.name, schoolCode: school.slug, subscription };
     });
 
     return NextResponse.json({
       message: "Your school workspace is ready. Sign in with your email and school code.",
-      ...result,
+      schoolName: result.schoolName,
+      schoolCode: result.schoolCode,
+      // A school whose workspace opened with no plan on record is told so rather than being
+      // handed a message that promises a trial it does not have.
+      ...(result.subscription
+        ? { planName: result.subscription.planName, trialDays: result.subscription.trialDays }
+        : { planName: null, trialDays: 0 }),
     }, { status: 201 });
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "P2002") {

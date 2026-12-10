@@ -1347,11 +1347,21 @@ async function main() {
     skip("adding, changing and removing calendar events", "--read-only was passed");
   } else {
     const stamp = Date.now().toString().slice(-6);
-    const dayAfter = (offset) => {
-      const day = new Date(`${today}T00:00:00.000Z`);
+    const dayFrom = (key, offset) => {
+      const day = new Date(`${key}T00:00:00.000Z`);
       day.setUTCDate(day.getUTCDate() + offset);
       return day.toISOString().slice(0, 10);
     };
+    const dayAfter = (offset) => dayFrom(today, offset);
+    // A date the way the screen and the log both write it: "Tue, 15 Dec 2026".
+    const logDateOf = (key) =>
+      new Date(`${key}T00:00:00.000Z`).toLocaleDateString("en-GB", {
+        weekday: "short",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        timeZone: "Africa/Accra",
+      });
     // Counted before anything is added, so "left as it was found" means what it says on a
     // workspace that already has a year of dates on it.
     const baseline = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
@@ -1397,13 +1407,18 @@ async function main() {
       /marked as a whole-school holiday/.test(closurePage) && /No register is expected on these days/.test(closurePage),
     );
 
+    // Anchored to the running term's own last day rather than to an offset from today: a run
+    // only proves that the part inside the term is counted when it straddles that last day,
+    // and the term ends whenever the school says it does.
+    const breakStart = dayFrom(String(runningTerm.endsOn ?? today), -1);
+    const breakEnd = dayFrom(String(runningTerm.endsOn ?? today), 2);
     const breakRun = await send(head.cookies, "POST", "/api/school/calendar", {
       action: "create-event",
       title: breakTitle,
       category: "HOLIDAY",
       allDay: true,
-      startDate: dayAfter(9),
-      endDate: dayAfter(12),
+      startDate: breakStart,
+      endDate: breakEnd,
     });
     check("a run of days can be added", breakRun.status === 201, JSON.stringify(breakRun.body).slice(0, 160));
     if (breakRun.body.eventId) created.push(String(breakRun.body.eventId));
@@ -1411,14 +1426,14 @@ async function main() {
     const breakRow = (breakListed.events ?? []).find((row) => row.title === breakTitle) ?? {};
     check(
       "the last day of a run is included, and the screen says how many days that is",
-      breakRow.endDate === dayAfter(12) && breakRow.dayCount === 4 && /\(4 days\)/.test(String(breakRow.datesLabel ?? "")),
+      breakRow.endDate === breakEnd && breakRow.dayCount === 4 && /\(4 days\)/.test(String(breakRow.datesLabel ?? "")),
       String(breakRow.datesLabel ?? "no label"),
     );
     check(
       "only the part of a run that falls inside the term is counted as a day closed",
-      ((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(dayAfter(9)) &&
-        !((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(dayAfter(12)),
-      `${breakListed.counts.closureDaysInActiveTerm} day(s) closed`,
+      ((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(breakStart) &&
+        !((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(breakEnd),
+      `${breakListed.counts.closureDaysInActiveTerm} day(s) closed, term ends ${runningTerm.endsOn}`,
     );
 
     const meeting = await send(head.cookies, "POST", "/api/school/calendar", {
@@ -1601,9 +1616,9 @@ async function main() {
     );
     check(
       "the removal is recorded with the dates it carried, so a date that disappeared still has a trace",
-      // The log renders a date the way the screen does — "13 Dec 2026" — not as a key.
+      // The log renders a date the way the screen does — "Tue, 15 Dec 2026" — not as a key.
       calendarLog.text.includes(`${holidayTitle} (moved)`) &&
-        calendarLog.text.includes("13 Dec 2026") &&
+        calendarLog.text.includes(`Previous dates: ${logDateOf(dayAfter(5))}`) &&
         calendarLog.text.includes(meetingTitle) &&
         calendarLog.text.includes("15:00"),
     );
@@ -1642,6 +1657,414 @@ async function main() {
         const platformCsv = await get(platform.cookies, "/api/platform/activity/export");
         check("both platform actions were logged", /School access paused/.test(platformCsv.text) && /School access restored/.test(platformCsv.text));
         check("the platform log names the school, not just its id", /\(akosua-demo\)|\(demo\)/.test(platformCsv.text));
+      }
+    }
+  }
+
+  // ── Subscriptions and the platform's own settings ──────────────────────────
+  //
+  // The ledger is read first and written second, so a `--read-only` run still proves
+  // everything the seeded workspace says about itself and only the changes are skipped.
+  // Nothing here registers a school: a second workspace would make the demo database
+  // unusable for the next seeded rebuild, which refuses to run anywhere but a demo.
+  if (SKIP_PLATFORM) {
+    skip("subscription and settings checks", "--skip-platform was passed");
+  } else {
+    const operator = await signIn(accounts.platform);
+    if (!operator.session.user?.isPlatformAdmin) {
+      skip("subscription and settings checks", `${accounts.platform} is not a Super Admin on this instance`);
+    } else {
+      const inDays = (days) => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+      const readLedger = async () => {
+        const reply = await get(operator.cookies, "/api/platform/subscriptions");
+        try {
+          return { status: reply.status, body: JSON.parse(reply.text) };
+        } catch {
+          return { status: reply.status, body: {} };
+        }
+      };
+      const demoRow = (body) => (body.schools ?? []).find((row) => row.schoolId === FIXTURES.schoolId) ?? {};
+
+      const first = await readLedger();
+      const seeded = demoRow(first.body).subscription ?? {};
+      check(
+        "the ledger answers an operator with the catalogue and every school's entitlement",
+        first.status === 200 && (first.body.plans ?? []).length >= 1 && (first.body.schools ?? []).length >= 1 && first.body.counts?.subscribed >= 1,
+        `${(first.body.plans ?? []).length} plan(s), ${(first.body.schools ?? []).length} school(s), ${first.body.counts?.subscribed} on a plan`,
+      );
+      check(
+        "the demo school's entitlement is the one the seed wrote",
+        seeded.planCode === "STANDARD" &&
+          seeded.statusLabel === "Active" &&
+          seeded.monthlyAmountLabel === "GH₵850.00" &&
+          seeded.recordedTotalLabel === "GH₵5,100.00" &&
+          seeded.pupilLimit === 600 &&
+          seeded.staffSeatLimit === 10,
+        JSON.stringify(seeded).slice(0, 150),
+      );
+      check(
+        "what is left of a period is counted when it is read, not stored as a status",
+        /\d+ days left/.test(String(seeded.stateLabel ?? "")) && seeded.isLapsed === false && seeded.periodEndsAtLabel === "01 Mar 2027",
+        String(seeded.stateLabel),
+      );
+      check(
+        "the money the platform is owed is kept apart from the months it gave away",
+        typeof first.body.totals?.monthlyRecurringLabel === "string" && typeof first.body.totals?.onTrialMonthlyLabel === "string",
+        `${first.body.totals?.monthlyRecurringLabel} owed, ${first.body.totals?.onTrialMonthlyLabel} on trial, ${first.body.totals?.recordedAllTimeLabel} recorded`,
+      );
+      check(
+        "the first active plan in the catalogue is the one a new school would start on",
+        first.body.planForNewSchools?.code === "STANDARD" && first.body.planForNewSchools?.trialDays === 30,
+        JSON.stringify(first.body.planForNewSchools ?? null),
+      );
+      check(
+        "a school's staff are refused the platform's ledger, and its screen",
+        (await send(head.cookies, "POST", "/api/platform/subscriptions", { action: "create-plan", code: "SNEAKED", name: "Sneaked", pupilLimit: 5, staffSeatLimit: 2 })).status === 403 &&
+          turnedAway(await get(head.cookies, "/platform/subscriptions"), "/login"),
+      );
+
+      const ledgerScreen = await get(operator.cookies, "/platform/subscriptions");
+      check(
+        "the subscriptions screen renders, and says out loud that nothing is charged here",
+        ledgerScreen.status === 200 &&
+          plainText(ledgerScreen.text).includes("Nothing is charged here: no payment provider is connected to this deployment") &&
+          /Recorded this year/.test(plainText(ledgerScreen.text)),
+        `${ledgerScreen.text.length} bytes`,
+      );
+      check(
+        "the screen puts a school's pupils beside the plan that allows them",
+        /\d+ of 600 pupils/.test(plainText(ledgerScreen.text)) && /\d+ of 10 seats/.test(plainText(ledgerScreen.text)),
+      );
+      check(
+        "the platform sidebar leads to both new screens and promises nothing left",
+        /href="\/platform\/subscriptions"/.test(ledgerScreen.text) &&
+          /href="\/platform\/settings"/.test(ledgerScreen.text) &&
+          !/>Soon</.test(ledgerScreen.text),
+      );
+
+      const settingsScreen = await get(operator.cookies, "/platform/settings");
+      check(
+        "the settings screen renders for an operator alone",
+        settingsScreen.status === 200 &&
+          plainText(settingsScreen.text).includes("Super Admin only") &&
+          plainText(settingsScreen.text).includes("Registration open") &&
+          turnedAway(await get(head.cookies, "/platform/settings"), "/login"),
+      );
+      check(
+        "the settings screen reports what this deployment does, and never a secret",
+        plainText(settingsScreen.text).includes("None — nothing is charged") &&
+          !/postgres:\/\//.test(settingsScreen.text) &&
+          !/AUTH_SECRET|DATABASE_URL|NOTIFICATION_WEBHOOK_SECRET/.test(settingsScreen.text),
+      );
+
+      const schoolView = await get(head.cookies, "/dashboard");
+      check(
+        "a school is told what it is entitled to before it is ever refused something",
+        plainText(schoolView.text).includes("Your plan.") &&
+          /You are on the Standard plan until 01 Mar 2027/.test(plainText(schoolView.text)) &&
+          /\d+ of 600 pupils and \d+ of 10 staff seats are in use/.test(plainText(schoolView.text)) &&
+          plainText(schoolView.text).includes("SUB-2026-0001"),
+      );
+
+      const paused = await get(jar(), "/access-paused");
+      check(
+        "a paused workspace is told nothing was deleted, and who can reopen it",
+        paused.status === 200 &&
+          plainText(paused.text).includes("School access is paused") &&
+          plainText(paused.text).includes("Nothing has been deleted"),
+      );
+
+      if (READ_ONLY) {
+        skip("the catalogue, the ledger's writes and the registration gate", "--read-only was passed");
+      } else {
+        const plan = async (payload) => send(operator.cookies, "POST", "/api/platform/subscriptions", payload);
+
+        const starter = await plan({
+          action: "create-plan",
+          code: "  smoke-starter ",
+          name: "Smoke Starter",
+          description: "A plan this check retires again.",
+          monthlyAmount: "300",
+          pupilLimit: "2",
+          staffSeatLimit: "2",
+          trialDays: "14",
+          sortOrder: "90",
+        });
+        check(
+          "a plan can be added to the catalogue, in the one shape its code is quoted in",
+          starter.status === 201 &&
+            starter.body.message === "Smoke Starter (SMOKE-STARTER) was added to the catalogue at GH₵300.00 a month, for up to 2 pupils and 2 staff seats.",
+          String(starter.body.message ?? starter.body.error),
+        );
+
+        const duplicate = await plan({ action: "create-plan", code: "SMOKE-STARTER", name: "Smoke Starter Again", pupilLimit: 5, staffSeatLimit: 2 });
+        check(
+          "a second plan cannot take a code the ledger already quotes",
+          duplicate.status === 409 &&
+            duplicate.body.error === "A plan called Smoke Starter already uses the code SMOKE-STARTER. Change one of them: the code is what the ledger quotes.",
+          String(duplicate.body.error),
+        );
+        const nameless = await plan({ action: "create-plan", code: "SMOKE-NAMELESS", pupilLimit: 5, staffSeatLimit: 2 });
+        check(
+          "a form left short is refused in a sentence about the field, not about the schema",
+          nameless.status === 400 && nameless.body.error === "Check the name: A plan name is at least 2 characters.",
+          String(nameless.body.error),
+        );
+
+        const plus = await plan({
+          action: "create-plan",
+          code: "SMOKE-PLUS",
+          name: "Smoke Starter Plus",
+          monthlyAmount: "450",
+          pupilLimit: "600",
+          staffSeatLimit: "10",
+          trialDays: "30",
+          sortOrder: "91",
+        });
+        check("a second plan can be added beside it", plus.status === 201, String(plus.body.message ?? plus.body.error));
+
+        const moved = await plan({
+          action: "put-school-on-plan",
+          schoolId: FIXTURES.schoolId,
+          planId: starter.body.planId,
+          status: "ACTIVE",
+          startedAt: today,
+          currentPeriodEndsAt: inDays(60),
+        });
+        check(
+          "a school can be moved to another plan, and the reply names both",
+          moved.status === 200 && /\bwas updated: plan Standard → Smoke Starter\b/.test(String(moved.body.message ?? "")),
+          String(moved.body.message ?? moved.body.error).slice(0, 150),
+        );
+
+        const fullPlan = await send(head.cookies, "POST", "/api/school/students", {
+          action: "create-student",
+          admissionNumber: `adm-limit-${Date.now().toString().slice(-6)}`,
+          fullName: "Esi Turned Away",
+          dateOfBirth: "2018-04-02",
+          gender: "FEMALE",
+          classId: FIXTURES.classId,
+          academicYearId: FIXTURES.academicYearId,
+          startsOn: today,
+          guardians: [{ fullName: "Kofi Turned Away", phone: "0244123993", relationship: "Father", isPrimary: true }],
+        });
+        check(
+          "a plan's pupil limit stops one more pupil, and says what to do about it",
+          fullPlan.status === 409 &&
+            /The Smoke Starter plan allows 2 pupils on roll and this school already has \d+, so there is no room for one more pupil\./.test(String(fullPlan.body.error ?? "")) &&
+            /Ask the platform team to move the school to a larger plan, or mark the pupils who have left\./.test(String(fullPlan.body.error ?? "")),
+          String(fullPlan.body.error).slice(0, 170),
+        );
+
+        const stamp = Date.now().toString().slice(-6);
+        const crowded = [
+          "Admission Number,Full Name,Gender,Date of Birth,Class,Guardian 1 Name,Guardian 1 Relationship,Guardian 1 Phone",
+          `LIM-${stamp}A,Ama No Room,Female,04/05/2016,Basic 4 A,Kojo No Room,Father,0244123994`,
+        ].join("\n");
+        const previewedFull = await send(head.cookies, "POST", "/api/school/imports", {
+          action: "preview-student-import",
+          fileName: `no-room-${stamp}.csv`,
+          fileText: crowded,
+          classId: FIXTURES.otherClassId,
+          startsOn: today,
+        });
+        check(
+          "the preview says a register will not fit before anybody commits it",
+          previewedFull.status === 200 &&
+            previewedFull.body.created === 0 &&
+            previewedFull.body.failed === 1 &&
+            /no room for one more pupil/.test(String(previewedFull.body.outcomes?.[0]?.message ?? "")),
+          String(previewedFull.body.outcomes?.[0]?.message ?? JSON.stringify(previewedFull.body)).slice(0, 150),
+        );
+        const ranFull = await send(head.cookies, "POST", "/api/school/imports", {
+          action: "run-student-import",
+          fileName: `no-room-${stamp}.csv`,
+          fileText: crowded,
+          classId: FIXTURES.otherClassId,
+          startsOn: today,
+        });
+        check(
+          "the import agrees with its preview, and adds nobody to a full plan",
+          ranFull.status === 201 && ranFull.body.created === 0 && ranFull.body.failed === 1,
+          `created ${ranFull.body.created}, failed ${ranFull.body.failed}`,
+        );
+
+        const year = Number(today.slice(0, 4));
+        // The seed writes SUB-2026-0001, so this year's next number is 0002 — and in any
+        // later year the sequence starts again at 0001, because it counts this year's rows.
+        const expectedNumber = `SUB-${year}-${year === 2026 ? "0002" : "0001"}`;
+        const payment = await plan({
+          action: "record-payment",
+          schoolId: FIXTURES.schoolId,
+          amount: "150",
+          method: "MOBILE_MONEY",
+          reference: `SMOKE/${stamp}`,
+          coversFrom: inDays(60),
+          coversTo: inDays(120),
+          note: "Part payment, recorded by the smoke check.",
+        });
+        check(
+          "money that arrived elsewhere can be recorded, numbered and dated",
+          payment.status === 201 && payment.body.number === expectedNumber,
+          String(payment.body.number ?? payment.body.error),
+        );
+        check(
+          "the reply says the period moved, and that SchoolDesk charged nothing",
+          String(payment.body.message ?? "").includes(`GH₵150.00 was recorded for Akosua Model Basic School (demo) against ${expectedNumber}`) &&
+            String(payment.body.message ?? "").includes("Nothing was charged by SchoolDesk: this is the record of money that moved elsewhere."),
+          String(payment.body.message ?? payment.body.error).slice(0, 170),
+        );
+
+        const afterPayment = await readLedger();
+        const paid = demoRow(afterPayment.body).subscription ?? {};
+        check(
+          "a recorded payment moves the period to the later date and joins the ledger's total",
+          paid.periodEndsAt === inDays(120) && paid.recordedTotalLabel === "GH₵5,250.00" && (paid.payments ?? []).some((row) => row.number === expectedNumber),
+          `${paid.periodEndsAtLabel}, ${paid.recordedTotalLabel}`,
+        );
+
+        const ontoPlus = await plan({ action: "put-school-on-plan", schoolId: FIXTURES.schoolId, planId: plus.body.planId });
+        check(
+          "a school can be moved on again, and the ledger keeps the payments it already recorded",
+          ontoPlus.status === 200 &&
+            /plan Smoke Starter → Smoke Starter Plus/.test(String(ontoPlus.body.message ?? "")) &&
+            (demoRow(ontoPlus.body.workspace ?? {}).subscription ?? {}).recordedTotalLabel === "GH₵5,250.00",
+          String(ontoPlus.body.message ?? ontoPlus.body.error).slice(0, 150),
+        );
+
+        const retired = await plan({ action: "set-plan-availability", planId: starter.body.planId, isActive: false });
+        check(
+          "a plan nobody is on is retired rather than deleted, and says so",
+          retired.status === 200 &&
+            retired.body.message === "Smoke Starter was deactivated and cannot be chosen for a school. No school is on it.",
+          String(retired.body.message ?? retired.body.error),
+        );
+        const refusedRetired = await plan({ action: "put-school-on-plan", schoolId: FIXTURES.schoolId, planId: starter.body.planId });
+        check(
+          "a retired plan cannot be chosen for a school",
+          refusedRetired.status === 409 &&
+            refusedRetired.body.error === "Smoke Starter is deactivated, so a school cannot be put on it. Reactivate the plan first, or choose another one.",
+          String(refusedRetired.body.error),
+        );
+
+        const home = await plan({
+          action: "put-school-on-plan",
+          schoolId: FIXTURES.schoolId,
+          planId: (first.body.plans ?? []).find((row) => row.code === "STANDARD").id,
+          status: "ACTIVE",
+          startedAt: "2026-09-01",
+          currentPeriodEndsAt: "2027-03-01",
+          graceEndsAt: "2027-03-01",
+        });
+        check(
+          "the school is put back on the plan it was seeded with, and the change names where it came from",
+          home.status === 200 &&
+            /plan Smoke Starter Plus → Standard/.test(String(home.body.message ?? "")) &&
+            /started \d{2} \w{3,4} \d{4} → 01 Sept 2026/.test(String(home.body.message ?? "")),
+          String(home.body.message ?? home.body.error).slice(0, 170),
+        );
+        const retiredPlus = await plan({ action: "set-plan-availability", planId: plus.body.planId, isActive: false });
+        check("the second plan this check made is retired too", retiredPlus.status === 200, String(retiredPlus.body.message ?? retiredPlus.body.error));
+
+        const tidied = await readLedger();
+        check(
+          "a retired plan stays in the catalogue, because payments recorded against it quote it",
+          (tidied.body.plans ?? []).length === 3 && tidied.body.counts?.activePlans === 1 && tidied.body.planForNewSchools?.code === "STANDARD",
+          `${(tidied.body.plans ?? []).length} plan(s), ${tidied.body.counts?.activePlans} active`,
+        );
+        check(
+          "the ledger is left as the seed wrote it, apart from the payment this check recorded",
+          demoRow(tidied.body).subscription?.planCode === "STANDARD" &&
+            demoRow(tidied.body).subscription?.periodEndsAt === "2027-03-01" &&
+            demoRow(tidied.body).subscription?.statusLabel === "Active",
+          JSON.stringify(demoRow(tidied.body).subscription ?? {}).slice(0, 150),
+        );
+
+        const platformCsv = await get(operator.cookies, "/api/platform/activity/export");
+        check(
+          "every ledger change reached the platform's own activity log",
+          // The demo school is already subscribed, so every move here is a change; "School put
+          // on a plan" is written only when a school gets its first subscription, at registration.
+          ["Subscription plan created", "Subscription plan deactivated", "School subscription changed", "Subscription payment recorded"].every(
+            (label) => platformCsv.text.includes(label),
+          ),
+          `rows ${rowsIn(platformCsv.text)}`,
+        );
+        check(
+          "the log quotes the change in words, the money in cedis and the plan by its code",
+          platformCsv.text.includes("What changed: plan Smoke Starter Plus → Standard; started") &&
+            platformCsv.text.includes("Amount: GH₵150.00") &&
+            platformCsv.text.includes("Method: MOBILE_MONEY") &&
+            platformCsv.text.includes("Plan code: SMOKE-STARTER") &&
+            platformCsv.text.includes(`School: Akosua Model Basic School (demo)`),
+        );
+
+        const settings = async (values) => send(operator.cookies, "POST", "/api/platform/settings", values);
+        const closed = await settings({
+          REGISTRATION_OPEN: false,
+          REGISTRATION_NOTICE: "Onboarding schools in Greater Accra first.",
+          SUPPORT_EMAIL: "support@akosua-demo.test",
+          SUPPORT_PHONE: "0302 000 000",
+        });
+        check(
+          "registration can be closed while the product runs, and the reply says what that means",
+          closed.status === 200 &&
+            closed.body.registrationOpen === false &&
+            String(closed.body.message ?? "").startsWith("Platform settings saved: public registration open → closed") &&
+            String(closed.body.message ?? "").includes("Public registration is now closed"),
+          String(closed.body.message ?? closed.body.error).slice(0, 170),
+        );
+
+        const closedScreen = await get(jar(), "/register");
+        check(
+          "a closed platform replaces the registration form rather than refusing it afterwards",
+          closedScreen.status === 200 &&
+            plainText(closedScreen.text).includes("Registration is closed") &&
+            plainText(closedScreen.text).includes("Onboarding schools in Greater Accra first.") &&
+            !closedScreen.text.includes('id="school-name"'),
+        );
+        const turned = await send(jar(), "POST", "/api/schools/register", {
+          schoolName: "Turned Away Model School",
+          adminName: "Ama Boateng",
+          email: "turned.away@akosua-demo.test",
+          phone: "0244123995",
+          password: PASSWORD,
+          privacyAccepted: true,
+        });
+        check(
+          "the API refuses too, with the same sentence and somebody to call",
+          turned.status === 403 &&
+            turned.body.error ===
+              "SchoolDesk is not registering new schools at the moment. Onboarding schools in Greater Accra first. To be added by hand, email support@akosua-demo.test or call 0302 000 000.",
+          String(turned.body.error),
+        );
+        check(
+          "a paused workspace is given the contact the platform just published",
+          plainText((await get(jar(), "/access-paused")).text).includes("email support@akosua-demo.test or call 0302 000 000"),
+        );
+        check(
+          "the settings are stored as they are dialled, and read back to an operator",
+          (await settings({ SUPPORT_PHONE: "0302 000 000" })).status === 409,
+          "a second save of the same number changes nothing",
+        );
+
+        const reopened = await settings({ REGISTRATION_OPEN: "true" });
+        check("registration can be opened again from the same screen", reopened.status === 200 && reopened.body.registrationOpen === true, String(reopened.body.message ?? reopened.body.error));
+        const openScreen = await get(jar(), "/register");
+        check(
+          "an open platform shows the form, the notice, and the plan a school would start on",
+          openScreen.status === 200 &&
+            openScreen.text.includes('id="school-name"') &&
+            plainText(openScreen.text).includes("Onboarding schools in Greater Accra first.") &&
+            plainText(openScreen.text).replace(/<[^>]+>/g, "").includes("You will start on Standard for 30 days"),
+        );
+        const settingsAgain = await get(operator.cookies, "/platform/settings");
+        check(
+          "flipping the switch back left the rest of the settings alone",
+          plainText(settingsAgain.text).includes("Registration open") &&
+            plainText(settingsAgain.text).includes("Onboarding schools in Greater Accra first.") &&
+            plainText(settingsAgain.text).includes("support@akosua-demo.test"),
+        );
       }
     }
   }

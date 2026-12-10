@@ -311,6 +311,10 @@ const FEE_STRUCTURES = [id(41), id(42)];
 const TEACHER_PROFILE = id(51);
 const ASSIGNMENTS = [id(52), id(53), id(54)];
 const STAFF = { head: id(61), teacher: id(62), bursar: id(63), platform: id(64) };
+/** The catalogue, the demo school's entitlement, and the one payment recorded against it. */
+const PLAN = id(6000);
+const SUBSCRIPTION = id(6001);
+const SUBSCRIPTION_PAYMENT = id(6002);
 const STAFF_MEMBERSHIPS = { head: id(71), teacher: id(72), bursar: id(73) };
 
 const pupilId = (index: PupilIndex) => id(100 + index);
@@ -469,6 +473,11 @@ export type DemoSeedExpectations = {
   classes: number;
   subjects: number;
   calendarEvents: number;
+  subscriptionPlans: number;
+  subscriptions: number;
+  subscriptionStatus: string;
+  subscriptionPayments: number;
+  subscriptionCollected: string;
   billed: string;
   waived: string;
   collected: string;
@@ -679,6 +688,63 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
     `-- and lands on the platform screens instead of a school workspace.`,
     insert(`"PlatformRoleAssignment"`, ["id", "userId", "role", "grantedAt"], [
       `  (${lit(id(85))}, ${lit(STAFF.platform)}, ${enumLit("SUPER_ADMIN", "PlatformRole")}, ${ts("2026-08-17 09:00:00")})`,
+    ]),
+    ``,
+    `-- The plan this demo school is on, its entitlement, and the one payment recorded`,
+    `-- against it. Six months at 850 cedis is 5,100, which is why the payment, the period`,
+    `-- it covers and the subscription's notes all say the same thing.`,
+    `--`,
+    `-- An upsert on the code rather than a plain INSERT: replacing the workspace truncates`,
+    `-- the school, which cascades to the subscription and the payment, but a plan belongs`,
+    `-- to the platform rather than to a school, so the row a previous run wrote is still`,
+    `-- sitting there. The subscription then finds its plan by code, because the row that`,
+    `-- survives keeps the id it was first given and that id is not this script's to assume.`,
+    `INSERT INTO "SubscriptionPlan" (`,
+    `  "id", "code", "name", "description", "monthlyAmount", "pupilLimit", "staffSeatLimit",`,
+    `  "trialDays", "sortOrder", "isActive", "createdById", "createdAt", "updatedAt"`,
+    `) VALUES (`,
+    `  ${lit(PLAN)}, 'STANDARD', 'Standard',`,
+    `  'Everything a basic school runs on: pupils, attendance, marks, report cards, fees and messages.',`,
+    `  850.00, 600, 10, 30, 1, true, ${lit(STAFF.platform)},`,
+    `  ${ts("2026-08-17 09:10:00")}, ${ts("2026-08-17 09:10:00")}`,
+    `)`,
+    `ON CONFLICT ("code") DO UPDATE SET`,
+    `  "name" = EXCLUDED."name",`,
+    `  "description" = EXCLUDED."description",`,
+    `  "monthlyAmount" = EXCLUDED."monthlyAmount",`,
+    `  "pupilLimit" = EXCLUDED."pupilLimit",`,
+    `  "staffSeatLimit" = EXCLUDED."staffSeatLimit",`,
+    `  "trialDays" = EXCLUDED."trialDays",`,
+    `  "sortOrder" = EXCLUDED."sortOrder",`,
+    `  "isActive" = EXCLUDED."isActive",`,
+    `  "updatedAt" = EXCLUDED."updatedAt";`,
+    ``,
+    `-- ACTIVE rather than TRIAL: the demo school has been running since September and has`,
+    `-- paid, so the workspace shows the state a school is in most of the time. The grace`,
+    `-- ends when the period does, which is what an operator writes when they have given no`,
+    `-- extra time -- it cannot end earlier, and the CHECK keeps it that way.`,
+    insert(`"SchoolSubscription"`, [
+      "id", "schoolId", "planId", "status", "startedAt", "currentPeriodEndsAt", "graceEndsAt",
+      "notes", "createdById", "createdAt", "updatedAt",
+    ], [
+      `  (${lit(SUBSCRIPTION)}, ${lit(SCHOOL)}, (SELECT "id" FROM "SubscriptionPlan" WHERE "code" = 'STANDARD')`,
+      ` ${enumLit("ACTIVE", "SubscriptionStatus")}, '2026-09-01', '2027-03-01', '2027-03-01'`,
+      ` 'Paid six months to 1 March 2027.', ${lit(STAFF.platform)}`,
+      ` ${ts("2026-09-08 09:30:00")}, ${ts("2026-09-08 09:30:00")})`,
+    ]),
+    ``,
+    `-- The first payment of the year, so the ledger's own sequence starts at 0001 and the`,
+    `-- next one an operator records is SUB-2026-0002. Recorded, not paid: nothing moves`,
+    `-- money here, and the row says what the platform received and when.`,
+    insert(`"SubscriptionPayment"`, [
+      "id", "subscriptionId", "schoolId", "number", "amount", "method", "reference",
+      "coversFrom", "coversTo", "note", "recordedAt", "recordedById", "createdAt", "updatedAt",
+    ], [
+      `  (${lit(SUBSCRIPTION_PAYMENT)}, ${lit(SUBSCRIPTION)}, ${lit(SCHOOL)}, 'SUB-2026-0001', 5100.00`,
+      ` ${enumLit("BANK_TRANSFER", "SubscriptionPaymentMethod")}, 'GTB/2026-090841'`,
+      ` '2026-09-01', '2027-03-01', 'Six months to 1 March 2027, cleared on the 8th.'`,
+      ` ${ts("2026-09-08 09:30:00")}, ${lit(STAFF.platform)}`,
+      ` ${ts("2026-09-08 09:30:00")}, ${ts("2026-09-08 09:30:00")})`,
     ]),
     ``,
     insert(`"TeacherProfile"`, ["id", "schoolId", "membershipId", "staffNumber", "jobTitle", "createdAt"], [
@@ -918,6 +984,11 @@ export function buildDemoSeed(options: { passwordHash: string }): GeneratedSeed 
       classes: CLASSES.length,
       subjects: SUBJECTS.length,
       calendarEvents: CALENDAR.length,
+      subscriptionPlans: 1,
+      subscriptions: 1,
+      subscriptionStatus: "ACTIVE",
+      subscriptionPayments: 1,
+      subscriptionCollected: "5100.00",
       billed: totals.billed.toFixed(2),
       waived: totals.waived.toFixed(2),
       collected: totals.collected.toFixed(2),

@@ -6,6 +6,7 @@ import { Bell, BookOpenCheck, CalendarDays, ClipboardCheck, History, Home, LogOu
 import { Brand } from "@/components/brand";
 import { buttonClassName } from "@/components/ui/button";
 import type { SchoolRole } from "@/lib/roles";
+import type { SchoolEntitlement } from "@/server/services/subscriptions";
 
 const navigation = [
   { label: "Overview", icon: Home, href: "/dashboard", ready: true, adminOnly: false },
@@ -39,12 +40,21 @@ export function AppShell({
   isDemo,
   userName,
   roles,
+  entitlement = null,
 }: {
   children: React.ReactNode;
   schoolName: string;
   isDemo: boolean;
   userName: string;
   roles: SchoolRole[];
+  /**
+   * What this school is entitled to, or nothing when it has no plan on record.
+   *
+   * Optional because most pages render this shell and only the ones that have already read
+   * the entitlement should pay for it: a school with no subscription gets no line here,
+   * rather than a line saying it has none.
+   */
+  entitlement?: SchoolEntitlement | null;
 }) {
   const pathname = usePathname();
   const primaryRole = roles[0] ? roleNames[roles[0]] ?? roles[0] : "School user";
@@ -63,6 +73,14 @@ export function AppShell({
         <div className="mt-8 rounded-xl bg-slate-50 px-3 py-3">
           <p className="truncate text-sm font-bold text-navy-900">{schoolName}</p>
           <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-500"><span className="h-1.5 w-1.5 rounded-full bg-teal-500" /> School workspace</div>
+          {entitlement && (
+            <div className="mt-2 rounded-lg border border-slate-200 bg-white px-2 py-1.5">
+              <p className="truncate text-[11px] font-bold text-navy-900">{entitlement.planName}</p>
+              <p className={`mt-0.5 text-[10px] leading-4 ${entitlement.isLapsed ? "font-bold text-rose-600" : "text-slate-500"}`}>
+                {entitlement.isLapsed ? entitlement.stateLabel : `${entitlement.statusLabel} · to ${entitlement.periodEndsAtLabel}`}
+              </p>
+            </div>
+          )}
           {isDemo && <span className="mt-2 inline-flex rounded-full bg-amber-100 px-2 py-0.5 text-[9px] font-bold uppercase tracking-wider text-amber-800">Demo data</span>}
         </div>
         <p className="mb-2 mt-8 px-3 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">Workspace</p>

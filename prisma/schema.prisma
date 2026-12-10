@@ -148,6 +148,39 @@ enum CalendarCategory {
   OTHER
 }
 
+/// What a school's subscription is doing. There is no EXPIRED value on purpose: nothing in
+/// this product runs at midnight to change a row, so a period that has gone by is *read* as
+/// lapsed from the dates stored here and the date the reader asked about. Storing a status
+/// that no job ever wrote would be a claim that something happened when it did not.
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+}
+
+/// How money reached the platform. Nothing here is charged by SchoolDesk: a payment row is
+/// a record of a transfer that happened somewhere else, so the method is what an operator
+/// was told, not what a provider reported.
+enum SubscriptionPaymentMethod {
+  BANK_TRANSFER
+  MOBILE_MONEY
+  CASH
+  CHEQUE
+  OTHER
+}
+
+/// The platform's own settings — the ones an operator has to be able to change while the
+/// product runs, which is why they are rows and not environment variables. Every key here
+/// is public by design: the registration screen is read by people with no account, and a
+/// refusal has to be able to say who to call. A secret is not a setting.
+enum PlatformSettingKey {
+  REGISTRATION_OPEN
+  REGISTRATION_NOTICE
+  SUPPORT_EMAIL
+  SUPPORT_PHONE
+}
+
 model User {
   id                    String                   @id @default(uuid()) @db.Uuid
   fullName              String
@@ -165,6 +198,10 @@ model User {
   platformAuditEntries  PlatformAuditLog[]        @relation("PlatformAuditActor")
   passwordResetTokens   PasswordResetToken[]
   notifications         NotificationOutbox[]
+  subscriptionPlansCreated SubscriptionPlan[]    @relation("SubscriptionPlanCreator")
+  subscriptionsCreated  SchoolSubscription[]     @relation("SchoolSubscriptionCreator")
+  subscriptionPaymentsRecorded SubscriptionPayment[] @relation("SubscriptionPaymentRecorder")
+  platformSettingsUpdated PlatformSetting[]      @relation("PlatformSettingEditor")
   publishedAnnouncements Announcement[] @relation("AnnouncementPublisher")
 
   @@index([status, createdAt])
@@ -210,6 +247,8 @@ model School {
   notifications NotificationOutbox[]
   importJobs   ImportJob[]
   importRows   ImportRow[]
+  subscription SchoolSubscription?
+  subscriptionPayments SubscriptionPayment[]
 
   @@index([status, createdAt])
 }
@@ -1014,4 +1053,112 @@ model ImportRow {
   @@unique([id, schoolId])
   @@index([jobId, status])
   @@index([schoolId, createdAt])
+}
+
+/// What the platform sells, and the limits each plan means. Retiring a plan is
+/// deactivating it: a school's subscription points here with `Restrict`, so the terms a
+/// school was given stay readable for as long as the school exists.
+model SubscriptionPlan {
+  id             String   @id @default(uuid()) @db.Uuid
+  /// Quoted by the ledger, the activity log and every sentence about a plan. Stored
+  /// trimmed and upper case, and the database CHECK holds it there.
+  code           String   @unique
+  name           String
+  /// What it includes, in words a school can be sent. Optional: not every plan has a
+  /// blurb, and an empty one is not the same as a missing one.
+  description    String?
+  /// Zero means free, which is a real arrangement rather than a mistake.
+  monthlyAmount  Decimal  @default(0) @db.Decimal(12, 2)
+  /// Pupils on roll the plan allows. Counted on `Student.status = ACTIVE`, so a pupil
+  /// marked as having left frees a place.
+  pupilLimit     Int
+  /// Staff seats the plan allows, counted on active memberships.
+  staffSeatLimit Int
+  /// How long a school that registers itself gets before the first period is due.
+  trialDays      Int      @default(30)
+  /// Position in the catalogue, and therefore which plan a new school starts on: the
+  /// first active plan by this order, then by age.
+  sortOrder      Int      @default(0)
+  isActive       Boolean  @default(true)
+  createdById    String?  @db.Uuid
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  createdBy      User?    @relation("SubscriptionPlanCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  subscriptions  SchoolSubscription[]
+
+  @@index([isActive, sortOrder])
+}
+
+/// One per school — the unique index on `schoolId` is the whole point. What a school was
+/// entitled to before is in the payments and the platform activity log, not in extra rows
+/// here, so "what is this school on" has one answer.
+model SchoolSubscription {
+  id                  String   @id @default(uuid()) @db.Uuid
+  schoolId            String   @unique @db.Uuid
+  planId              String   @db.Uuid
+  status              SubscriptionStatus @default(TRIAL)
+  startedAt           DateTime @db.Date
+  /// The date the current period runs to. Read against today, this is what makes a
+  /// subscription lapsed; no job ever writes a status to say so.
+  currentPeriodEndsAt DateTime @db.Date
+  /// Set only by an operator, only forwards, and only past `currentPeriodEndsAt`: a grace
+  /// is time given while a payment is on its way, and the CHECK keeps it an extension.
+  graceEndsAt         DateTime? @db.Date
+  notes               String?
+  createdById         String?  @db.Uuid
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  school              School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  plan                SubscriptionPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+  createdBy           User?    @relation("SchoolSubscriptionCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  payments            SubscriptionPayment[]
+
+  @@unique([id, schoolId])
+  @@index([planId])
+  @@index([status])
+}
+
+/// One row per payment recorded, numbered `SUB-<year>-<sequence>`. Immutable except for
+/// the note: the database refuses an edit to anything else and refuses a delete outright,
+/// because a ledger that can be tidied is not a ledger.
+model SubscriptionPayment {
+  id             String   @id @default(uuid()) @db.Uuid
+  subscriptionId String   @db.Uuid
+  schoolId       String   @db.Uuid
+  number         String   @unique
+  amount         Decimal  @db.Decimal(12, 2)
+  method         SubscriptionPaymentMethod
+  /// What the school or the bank called it, so the row can be matched to a statement.
+  reference      String?
+  /// The period this payment covers, stated by the operator. It is never derived by
+  /// dividing the amount by the monthly figure: money and months are not the same
+  /// question, and a school that paid for five months at a discount paid for five months.
+  coversFrom     DateTime @db.Date
+  coversTo       DateTime @db.Date
+  /// The one column written later, and the only one that may be.
+  note           String?
+  recordedAt     DateTime @default(now())
+  recordedById   String?  @db.Uuid
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  subscription   SchoolSubscription @relation(fields: [subscriptionId, schoolId], references: [id, schoolId], onDelete: Cascade, onUpdate: Cascade)
+  school         School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  recordedBy     User?    @relation("SubscriptionPaymentRecorder", fields: [recordedById], references: [id], onDelete: SetNull)
+
+  @@index([subscriptionId, recordedAt])
+  @@index([schoolId, recordedAt])
+}
+
+/// One row per setting, keyed on the key, so an upsert is the whole write path and a key
+/// nobody has saved is absent rather than blank. Readable by anybody, writable only in a
+/// verified platform-admin transaction.
+model PlatformSetting {
+  key         PlatformSettingKey @id
+  value       String   @default("")
+  updatedById String?  @db.Uuid
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  updatedBy   User?    @relation("PlatformSettingEditor", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@index([updatedAt])
 }
