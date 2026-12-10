@@ -202,7 +202,7 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
     // Filename order is what `migrate deploy` uses, so a migration named out of
     // sequence would apply in the wrong order here too.
     expect(database.migrations).toEqual([...database.migrations].sort());
-    expect(database.migrations[database.migrations.length - 1]).toContain("phase19");
+    expect(database.migrations[database.migrations.length - 1]).toContain("phase20");
   });
 
   it("records that row-level security cannot fire in this harness", async () => {
