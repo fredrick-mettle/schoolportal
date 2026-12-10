@@ -1,6 +1,7 @@
 "use client";
 
 import type { FormEvent, ReactNode } from "react";
+import type { SchoolEntitlement } from "@/server/services/subscriptions";
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -100,7 +101,7 @@ function SectionCard({ icon: Icon, title, description, children, id }: { icon: t
   );
 }
 
-export function SchoolSetup({ data }: { data: SetupData }) {
+export function SchoolSetup({ data, entitlement = null }: { data: SetupData; entitlement?: SchoolEntitlement | null }) {
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<TabId>("profile");
   const [busy, setBusy] = useState(false);
@@ -291,6 +292,21 @@ export function SchoolSetup({ data }: { data: SetupData }) {
 
           {activeTab === "staff" && <div className="space-y-5">
             <SectionCard icon={UsersRound} title="Teacher accounts" description="Create staff sign-in profiles for this school. Teachers must replace the initial password at first sign-in. SchoolDesk does not send passwords or record staff privacy-notice acknowledgment.">
+              {entitlement && (
+                <p
+                  className={`mb-4 rounded-xl border px-4 py-3 text-[11px] leading-5 ${
+                    entitlement.seatHeadroom === 0 ? "border-rose-200 bg-rose-50 text-rose-900" : "border-slate-200 bg-slate-50 text-slate-600"
+                  }`}
+                >
+                  <strong>
+                    {entitlement.seatCount} of {entitlement.seatLimit} staff seats filled
+                  </strong>{" "}
+                  on the {entitlement.planName} plan.
+                  {entitlement.seatHeadroom === 0
+                    ? " There is no room for another teacher account: ask the platform team to move the school to a larger plan, or pause the account of somebody who has left in Staff & classes."
+                    : ` Room for ${entitlement.seatHeadroom} more.`}
+                </p>
+              )}
               <form className="grid gap-4 sm:grid-cols-2" onSubmit={(event) => submit(event, { action: "create-teacher", ...teacherForm }, () => setTeacherForm({ fullName: "", email: "", phone: "", staffNumber: "", jobTitle: "Teacher", initialPassword: "" }))}>
                 <Field label="Full name" htmlFor="teacher-name"><input id="teacher-name" className="field-control" required minLength={2} maxLength={120} autoComplete="name" placeholder="Teacher full name" value={teacherForm.fullName} onChange={(event) => setTeacherForm((current) => ({ ...current, fullName: event.target.value }))} /></Field>
                 <Field label="Email address" htmlFor="teacher-email"><input id="teacher-email" type="email" className="field-control" required maxLength={254} autoComplete="email" placeholder="teacher@school.com" value={teacherForm.email} onChange={(event) => setTeacherForm((current) => ({ ...current, email: event.target.value }))} /></Field>

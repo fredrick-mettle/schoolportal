@@ -168,6 +168,10 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   SCHOOL_SUBSCRIPTION_CHANGED: { label: "School subscription changed", group: "platform" },
   SUBSCRIPTION_PAYMENT_RECORDED: { label: "Subscription payment recorded", group: "platform" },
   PLATFORM_SETTINGS_UPDATED: { label: "Platform settings saved", group: "platform" },
+  // A download of the ledger is a platform action rather than an `exports` one, beside the
+  // system-activity download it mirrors: what an operator took out of the platform's own
+  // books is read in the platform's log, not in a school's.
+  SUBSCRIPTION_LEDGER_EXPORTED: { label: "Subscription ledger downloaded", group: "platform" },
 };
 
 /** Model names as they appear in `entityType`, rendered for people. */
@@ -197,6 +201,7 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   SchoolSubscription: "School subscription",
   SubscriptionPayment: "Subscription payment",
   PlatformSetting: "Platform setting",
+  SubscriptionLedger: "Subscription ledger",
 };
 
 /** Detail keys whose generic rendering would be unclear. */
@@ -245,6 +250,11 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   pupilLimit: "Pupils allowed",
   staffSeatLimit: "Staff seats allowed",
   monthlyAmount: "Monthly amount",
+  plans: "Plans in the file",
+  schools: "Schools in the file",
+  subscribed: "Schools on a plan",
+  payments: "Receipts in the file",
+  recordedAmount: "Recorded in all",
 };
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);

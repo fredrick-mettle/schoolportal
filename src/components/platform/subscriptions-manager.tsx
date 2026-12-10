@@ -3,7 +3,7 @@
 import type { FormEvent } from "react";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { Building2, CalendarClock, CreditCard, LoaderCircle, Pencil, Plus, ShieldCheck, Wallet } from "lucide-react";
+import { Building2, CalendarClock, CreditCard, Download, LoaderCircle, Pencil, Plus, ShieldCheck, Wallet } from "lucide-react";
 import { buttonClassName } from "@/components/ui/button";
 import {
   SUBSCRIPTION_PAYMENT_METHODS,
@@ -172,9 +172,14 @@ export function SubscriptionsManager({ workspace: initialWorkspace }: { workspac
             connected to this deployment, so a payment is a record of money that moved elsewhere.
           </p>
         </div>
-        <button type="button" onClick={() => editPlan(null)} className={buttonClassName("primary", "min-h-10 w-fit px-4 text-xs")}>
-          <Plus size={15} /> New plan
-        </button>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <a href="/api/platform/subscriptions/export" className={buttonClassName("secondary", "min-h-10 px-4 text-xs")}>
+            <Download size={15} /> Download CSV
+          </a>
+          <button type="button" onClick={() => editPlan(null)} className={buttonClassName("primary", "min-h-10 w-fit px-4 text-xs")}>
+            <Plus size={15} /> New plan
+          </button>
+        </div>
       </div>
 
       <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">

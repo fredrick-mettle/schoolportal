@@ -20,6 +20,7 @@ import {
   planCodeOf,
   planFieldsOf,
   registrationOpenOf,
+  seatCapacityMessageOf,
   settingValueOf,
   supportLineOf,
   textOf,
@@ -307,5 +308,17 @@ describe("capacityMessageOf", () => {
     );
     expect(capacityMessageOf({ planName: "Starter", pupilLimit: 1, pupilCount: 1 }, 24)).toMatch(/allows 1 pupil on roll/);
     expect(capacityMessageOf({ planName: "Starter", pupilLimit: 20, pupilCount: 18 }, 5)).toMatch(/no room for 5 more pupils/);
+  });
+});
+
+describe("seatCapacityMessageOf", () => {
+  it("names the plan, both numbers, and the two ways out", () => {
+    expect(seatCapacityMessageOf({ planName: "Standard", staffSeatLimit: 10, staffSeatCount: 10 }, 1)).toBe(
+      "The Standard plan allows 10 staff seats and this school already has 10 of them filled, so there is no room for one more member of staff. " +
+        "Ask the platform team to move the school to a larger plan, or pause the accounts of the staff who have left.",
+    );
+    // One seat reads as one seat, not as "1 staff seats".
+    expect(seatCapacityMessageOf({ planName: "Starter", staffSeatLimit: 1, staffSeatCount: 1 }, 1)).toMatch(/allows 1 staff seat and/);
+    expect(seatCapacityMessageOf({ planName: "Starter", staffSeatLimit: 1, staffSeatCount: 1 }, 3)).toMatch(/no room for 3 more members of staff/);
   });
 });

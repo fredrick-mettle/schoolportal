@@ -3266,4 +3266,147 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
       signInAs(adminContext());
     });
   });
+
+  /**
+   * The plan's staff-seat limit, at the two places a seat is taken.
+   *
+   * Pinned here rather than in the ledger suite because this is a school's own write path:
+   * the limit has to stop the write inside the school's transaction, arrive as a 409 with a
+   * sentence a headteacher can act on, and leave nothing half-created behind it. A count
+   * displayed on the ledger is not a limit; this is what makes it one.
+   */
+  describe("staff seats a plan allows", () => {
+    const seatSchool: Json = {};
+
+    /**
+     * This suite's `beforeEach` signs in as the *first* school's administrator, so every step
+     * here has to say whose workspace it is acting in — a seat limit is a school's own, and a
+     * check run as somebody else would be measuring the wrong school.
+     */
+    const asSeatAdmin = () => signInAs(memberContext(seatSchool, ["SCHOOL_ADMIN"]));
+
+    /** A teacher account, created through the setup route as the seat school's own admin. */
+    function createTeacher(fullName: string, email: string, phone: string) {
+      return call(setupRoute.POST, post("/api/school/setup", {
+        action: "create-teacher",
+        fullName,
+        email,
+        phone,
+        staffNumber: "",
+        jobTitle: "Teacher",
+        initialPassword: TEACHER_PASSWORD,
+      }));
+    }
+
+    it("lets a school with no subscription hire without asking the platform", async () => {
+      const result = await call(registerRoute.POST, post("/api/schools/register", {
+        schoolName: "Seat Limit Demonstration School",
+        adminName: "Efua Danquah",
+        email: "efua.admin@example.com",
+        phone: "0244000321",
+        password: ADMIN_PASSWORD,
+        privacyAccepted: true,
+      }, { "x-forwarded-for": "203.0.113.31" }));
+      expectStatus(result, 201);
+
+      const created = await adminPrisma.school.findFirstOrThrow({ where: { slug: String(result.body.schoolCode) } });
+      const rows = await inSchool(created.id, async (tx) => ({
+        user: await tx.user.findUnique({ where: { email: "efua.admin@example.com" } }),
+        membership: await tx.schoolMembership.findFirst({ where: { schoolId: created.id } }),
+        subscriptions: await tx.schoolSubscription.count({ where: { schoolId: created.id } }),
+      }));
+      Object.assign(seatSchool, {
+        id: created.id,
+        name: created.name,
+        slug: created.slug,
+        userId: rows.user?.id,
+        membershipId: rows.membership?.id,
+      });
+      // No plan on record at registration, so no subscription — and no limit either. A school
+      // must not be locked out of hiring because an operator has not got round to the ledger.
+      expect(rows.subscriptions).toBe(0);
+      signInAs(memberContext(seatSchool, ["SCHOOL_ADMIN"]));
+
+      const first = await createTeacher("Yaw Boateng", "yaw.teacher@example.com", "0244000322");
+      expectStatus(first, 200);
+      const second = await createTeacher("Abena Osei", "abena.teacher@example.com", "0244000323");
+      expectStatus(second, 200);
+
+      const members = await adminPrisma.schoolMembership.count({ where: { schoolId: String(seatSchool.id), status: "ACTIVE" } });
+      expect(members).toBe(3);
+    });
+
+    it("refuses a third teacher once the plan's seats are full, and writes nothing", async () => {
+      asSeatAdmin();
+      // Put the school on a plan that allows exactly the three seats the school has filled —
+      // the shape a school is in when the platform moves it down a tier, or hires its fourth
+      // teacher on a plan bought for three.
+      const plan = await adminPrisma.subscriptionPlan.create({
+        data: { code: "THREE-SEAT", name: "Three Seat", monthlyAmount: "120.00", pupilLimit: 50, staffSeatLimit: 3, trialDays: 30, sortOrder: 9 },
+      });
+      await adminPrisma.schoolSubscription.create({
+        data: {
+          schoolId: String(seatSchool.id),
+          planId: plan.id,
+          status: "ACTIVE",
+          startedAt: new Date(`${dayKey(-10)}T00:00:00.000Z`),
+          currentPeriodEndsAt: new Date(`${dayKey(20)}T00:00:00.000Z`),
+        },
+      });
+
+      const refused = await createTeacher("Kojo Antwi", "kojo.teacher@example.com", "0244000324");
+      expectStatus(refused, 409);
+      expect(refused.body.error).toBe(
+        "The Three Seat plan allows 3 staff seats and this school already has 3 of them filled, " +
+          "so there is no room for one more member of staff. Ask the platform team to move the school to a larger plan, " +
+          "or pause the accounts of the staff who have left.",
+      );
+      // Refused before anything was written: no half-created account for anybody to clean up.
+      expect(await adminPrisma.user.count({ where: { email: "kojo.teacher@example.com" } })).toBe(0);
+      expect(await inSchool(String(seatSchool.id), (tx) => tx.schoolMembership.count({ where: { schoolId: String(seatSchool.id) } }))).toBe(3);
+      expect(JSON.stringify(refused.body)).not.toMatch(/route\.ts|tx\.|prisma|invocation/i);
+    });
+
+    it("frees a seat by pausing an account, and then fills it", async () => {
+      asSeatAdmin();
+      const paused = await inSchool(String(seatSchool.id), (tx) =>
+        tx.schoolMembership.findFirst({ where: { schoolId: String(seatSchool.id), user: { email: "abena.teacher@example.com" } } }),
+      );
+      const pause = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: paused?.id,
+        status: "SUSPENDED",
+        reason: "Left the school at the end of the term.",
+      }));
+      expectStatus(pause, 200);
+
+      const nowAllowed = await createTeacher("Kojo Antwi", "kojo.teacher@example.com", "0244000324");
+      expectStatus(nowAllowed, 200);
+      // The seat Abena's pause freed is the one Kojo's account now fills: still three, and
+      // the plan still allows three.
+      expect(await inSchool(String(seatSchool.id), (tx) => tx.schoolMembership.count({ where: { schoolId: String(seatSchool.id), status: "ACTIVE" } }))).toBe(3);
+    });
+
+    it("refuses to bring a paused account back past the limit, and leaves it paused", async () => {
+      asSeatAdmin();
+      // The hole a count-only check would leave: pause somebody, hire a replacement, then
+      // bring the first one back. Both seats are taken again, so this is refused too.
+      const paused = await inSchool(String(seatSchool.id), (tx) =>
+        tx.schoolMembership.findFirst({ where: { schoolId: String(seatSchool.id), user: { email: "abena.teacher@example.com" } } }),
+      );
+      const refused = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: paused?.id,
+        status: "ACTIVE",
+      }));
+      expectStatus(refused, 409);
+      expect(refused.body.error).toMatch(/^The Three Seat plan allows 3 staff seats/);
+      expect(refused.body.error).toMatch(/pause the accounts of the staff who have left\.$/);
+
+      const unchanged = await inSchool(String(seatSchool.id), (tx) =>
+        tx.schoolMembership.findFirst({ where: { id: String(paused?.id) }, select: { status: true } }),
+      );
+      expect(unchanged?.status).toBe("SUSPENDED");
+    });
+  });
 });

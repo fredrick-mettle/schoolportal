@@ -4,6 +4,7 @@ import { z } from "zod";
 import { getAuthContext } from "@/lib/auth/context";
 import { isSameOriginRequest } from "@/lib/auth/origin";
 import { isDatabaseError, isUniqueConflict } from "@/lib/db/errors";
+import { PlanLimitError, assertPlanAllowsStaffSeats } from "@/server/services/subscriptions";
 import { normalizeGhanaPhone } from "@/lib/phone";
 import { withTenantContext } from "@/lib/tenancy/context";
 
@@ -167,6 +168,10 @@ export async function POST(request: Request) {
         }
         case "create-teacher": {
           if (!teacherPasswordHash) throw new Error("The initial password could not be secured.");
+          // A teacher account is a staff seat, and a plan's seat limit is a limit. Checked
+          // first, before anything is written: the refusal has to be about the plan, not
+          // about a half-created account somebody has to clean up.
+          await assertPlanAllowsStaffSeats(tx, context.schoolId, 1);
           let phoneE164: string;
           try { phoneE164 = normalizeGhanaPhone(payload.phone); }
           catch (error) { throw new Error(error instanceof Error ? error.message : "Enter a valid Ghana phone number."); }
@@ -205,6 +210,10 @@ export async function POST(request: Request) {
   } catch (error) {
     const message = error instanceof Error ? error.message : "School setup could not be saved.";
     if (message === "SCHOOL_ACCESS_PAUSED") return NextResponse.json({ error: "This school workspace is suspended." }, { status: 403 });
+    // The plan's seat limit, in the service's own words: it names the plan, both numbers and
+    // the two ways out, which the message-pattern match below is deliberately too narrow to
+    // repeat.
+    if (error instanceof PlanLimitError) return NextResponse.json({ error: error.message }, { status: 409 });
     if (isUniqueConflict(error)) return NextResponse.json({ error: "A record with those details already exists in this school." }, { status: 409 });
     // Never repeat a database error: Prisma quotes the source around the failure, which
     // would leak file paths and would match this pattern with the text it quotes.
