@@ -2058,7 +2058,7 @@ async function main() {
         check(
           "the download says plainly that SchoolDesk charged nothing to produce it",
           ledgerCsv.text.includes("SchoolDesk charged nothing") &&
-            ledgerCsv.text.includes("no payment provider is connected to this deployment") &&
+            ledgerCsv.text.includes("No payment provider is connected to this deployment") &&
             /attachment; filename="schooldesk-subscriptions-\d{2}-\d{2}-\d{4}\.csv"/.test(ledgerCsv.headers.get("content-disposition") ?? "") &&
             /no-store/.test(ledgerCsv.headers.get("cache-control") ?? ""),
           String(ledgerCsv.headers.get("content-disposition") ?? "").slice(0, 120),
