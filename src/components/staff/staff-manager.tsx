@@ -1,6 +1,7 @@
 "use client";
 
 import type { FormEvent, ReactNode } from "react";
+import type { SchoolEntitlement } from "@/server/services/subscriptions";
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -99,7 +100,7 @@ function Field({ label, htmlFor, hint, children }: { label: string; htmlFor: str
   );
 }
 
-export function StaffManager({ data }: { data: StaffWorkspaceData }) {
+export function StaffManager({ data, entitlement = null }: { data: StaffWorkspaceData; entitlement?: SchoolEntitlement | null }) {
   const router = useRouter();
   const [tab, setTab] = useState<Tab>("staff");
   const [pending, setPending] = useState<Pending>(null);
@@ -188,6 +189,29 @@ export function StaffManager({ data }: { data: StaffWorkspaceData }) {
         <Metric label="Teaching assignments" value={data.counts.assignments.toLocaleString("en-GH")} tone="text-blue-700" />
         <Metric label="Courses needing attention" value={gaps ? gaps.toLocaleString("en-GH") : "None"} tone={gaps ? "text-red-700" : "text-teal-700"} />
       </div>
+
+      {/*
+        The plan's seat limit, on the screen where a seat is freed or taken. Pausing an
+        account and bringing one back are both seat decisions, so this says how many are
+        left before anybody clicks — and when there are none left it says what to do, in the
+        same words the refusal will use. A school with no subscription gets no line at all,
+        because it has no limit to be told about.
+      */}
+      {entitlement && (
+        <p
+          className={`mt-3 rounded-xl border px-4 py-3 text-xs leading-5 ${
+            entitlement.seatHeadroom === 0 ? "border-rose-200 bg-rose-50 text-rose-900" : "border-slate-200 bg-slate-50 text-slate-600"
+          }`}
+        >
+          <strong>
+            {entitlement.seatCount} of {entitlement.seatLimit} staff seats filled
+          </strong>{" "}
+          on the {entitlement.planName} plan.
+          {entitlement.seatHeadroom === 0
+            ? " There is no room for another teacher account: ask the platform team to move the school to a larger plan, or pause the account of somebody who has left."
+            : ` Room for ${entitlement.seatHeadroom} more. Pausing the account of somebody who has left frees one, and bringing an account back takes one.`}
+        </p>
+      )}
 
       {notice && (
         <p className="mt-4 flex items-start gap-2 rounded-xl border border-teal-200 bg-teal-50 px-4 py-3 text-xs leading-5 text-teal-900">

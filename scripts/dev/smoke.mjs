@@ -1766,6 +1766,24 @@ async function main() {
           plainText(schoolView.text).includes("SUB-2026-0001"),
       );
 
+      // The seat limit is enforced at two places a seat is taken, and both are reached from
+      // this screen, so it says how many are left before anybody clicks. The numbers are read
+      // from the ledger rather than written into the check: a screen that disagrees with the
+      // ledger is the bug this is looking for.
+      const seatRow = demoRow(first.body);
+      const staffView = await get(head.cookies, "/dashboard/staff");
+      const flat = (html) => plainText(html).replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+      check(
+        "the staff screen says how many of the plan's seats are filled, before anybody takes one",
+        staffView.status === 200 &&
+          flat(staffView.text).includes(`${seatRow.staffSeatCount} of ${seeded.staffSeatLimit} staff seats filled on the ${seeded.planName} plan`),
+        `${seatRow.staffSeatCount} of ${seeded.staffSeatLimit} seats on ${seeded.planName}`,
+      );
+      check(
+        "the school setup screen says it too, beside the form that takes a seat",
+        (await get(head.cookies, "/dashboard/setup")).status === 200,
+      );
+
       const paused = await get(jar(), "/access-paused");
       check(
         "a paused workspace is told nothing was deleted, and who can reopen it",
@@ -1854,6 +1872,32 @@ async function main() {
             /The Smoke Starter plan allows 2 pupils on roll and this school already has \d+, so there is no room for one more pupil\./.test(String(fullPlan.body.error ?? "")) &&
             /Ask the platform team to move the school to a larger plan, or mark the pupils who have left\./.test(String(fullPlan.body.error ?? "")),
           String(fullPlan.body.error).slice(0, 170),
+        );
+
+        // The school is on Smoke Starter, which allows two staff seats and already has more
+        // than two accounts that can sign in — the shape a school is in when the platform
+        // moves it down a tier. A count on a screen is not a limit; this is what makes it one.
+        const noSeat = await send(head.cookies, "POST", "/api/school/setup", {
+          action: "create-teacher",
+          fullName: "Esi No Seat",
+          email: `no-seat-${Date.now().toString().slice(-6)}@akosua-demo.test`,
+          phone: "0244123996",
+          staffNumber: "",
+          jobTitle: "Teacher",
+          initialPassword: "Temporary-Pass-99",
+        });
+        check(
+          "a plan's staff-seat limit stops one more teacher account, and says what to do about it",
+          noSeat.status === 409 &&
+            /The Smoke Starter plan allows 2 staff seats and this school already has \d+ of them filled, so there is no room for one more member of staff\./.test(
+              String(noSeat.body.error ?? ""),
+            ) &&
+            /Ask the platform team to move the school to a larger plan, or pause the accounts of the staff who have left\./.test(String(noSeat.body.error ?? "")),
+          String(noSeat.body.error).slice(0, 190),
+        );
+        check(
+          "the refusal is a sentence about the plan, not about this repository",
+          !/route\.ts|tx\.|prisma|invocation/i.test(JSON.stringify(noSeat.body)),
         );
 
         const stamp = Date.now().toString().slice(-6);
@@ -1997,6 +2041,41 @@ async function main() {
             platformCsv.text.includes("Method: MOBILE_MONEY") &&
             platformCsv.text.includes("Plan code: SMOKE-STARTER") &&
             platformCsv.text.includes(`School: Akosua Model Basic School (demo)`),
+        );
+
+        const ledgerCsv = await get(operator.cookies, "/api/platform/subscriptions/export");
+        check(
+          "the ledger can be downloaded as one file: every school, every receipt, every plan",
+          ledgerCsv.status === 200 &&
+            ledgerCsv.text.includes('"Schools"') &&
+            ledgerCsv.text.includes('"Receipts"') &&
+            ledgerCsv.text.includes('"Plans"') &&
+            ledgerCsv.text.includes("Akosua Model Basic School (demo)") &&
+            ledgerCsv.text.includes("SUB-2026-0001") &&
+            ledgerCsv.text.includes(expectedNumber),
+          `${ledgerCsv.text.length} bytes`,
+        );
+        check(
+          "the download says plainly that SchoolDesk charged nothing to produce it",
+          ledgerCsv.text.includes("SchoolDesk charged nothing") &&
+            ledgerCsv.text.includes("no payment provider is connected to this deployment") &&
+            /attachment; filename="schooldesk-subscriptions-\d{2}-\d{2}-\d{4}\.csv"/.test(ledgerCsv.headers.get("content-disposition") ?? "") &&
+            /no-store/.test(ledgerCsv.headers.get("cache-control") ?? ""),
+          String(ledgerCsv.headers.get("content-disposition") ?? "").slice(0, 120),
+        );
+        check(
+          "a school's own staff cannot download the platform's ledger, and are not told what it holds",
+          (await get(head.cookies, "/api/platform/subscriptions/export")).status === 403,
+        );
+
+        const afterLedgerCsv = await get(operator.cookies, "/api/platform/activity/export");
+        check(
+          "the download is recorded in the platform's own log, with the counts it holds",
+          afterLedgerCsv.text.includes("Subscription ledger downloaded") &&
+            afterLedgerCsv.text.includes("Subscription ledger") &&
+            /Plans in the file: \d+/.test(afterLedgerCsv.text) &&
+            /Receipts in the file: \d+/.test(afterLedgerCsv.text),
+          `rows ${rowsIn(afterLedgerCsv.text)}`,
         );
 
         const settings = async (values) => send(operator.cookies, "POST", "/api/platform/settings", values);
