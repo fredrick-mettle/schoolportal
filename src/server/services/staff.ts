@@ -460,6 +460,47 @@ export function roleChangeOf(before: SchoolRole[], after: SchoolRole[]): RoleCha
   return { added, removed, unchanged: added.length === 0 && removed.length === 0 };
 }
 
+/** The sentence for refusing to take the last leadership role away from the last leader. */
+export const LAST_LEADER_ROLE_REFUSAL =
+  "This is the last leadership account that can sign in, and those roles are what make it one. " +
+  "Give somebody else School administrator or Headteacher first, or ask the platform operator to do it.";
+
+/** The sentence for refusing to remove the last leadership account. */
+export const LAST_LEADER_REMOVAL_REFUSAL =
+  "This is the last leadership account that can sign in. Removing it would leave the workspace with nobody able to administer it. " +
+  "Bring somebody else up first, or ask the platform operator.";
+
+/** The sentence for a guardian, which is the same one the pause path already uses. */
+export const GUARDIAN_NOT_STAFF_REFUSAL =
+  "That account is a parent or guardian, not a member of staff. Manage it from the pupil's record.";
+
+/**
+ * The sentence for changing your own account from the staff directory.
+ *
+ * Enforced here rather than only by the absent button the screen shows, because the rule is
+ * not about the screen: an administrator who demotes themselves is not making a change to the
+ * staff, they are leaving the school unable to make one, and if they also remove their own
+ * membership they are left signed in to a workspace with no membership to sign in through.
+ * The pause path and the password path already refuse it; these two are the same refusal.
+ */
+export function selfChangeRefusalOf(verb: "change" | "remove") {
+  return `You cannot ${verb} your own account from here. Ask another administrator, or ask the platform operator.`;
+}
+
+/**
+ * The sentence for a removal reason that is too short, exported because the route's form
+ * validation says it first.
+ *
+ * A removal reason is not a pause reason. A pause is written onto a membership row that stays
+ * in the directory, where somebody can read it next to the account; a removal takes the row
+ * with it, so the reason in the activity log is the only record there ever was of why this
+ * person is not here any more. Both checks quote this one sentence so the form and the service
+ * cannot drift apart about what a removal reason is for.
+ */
+export function removalReasonSentenceOf() {
+  return `Say why this account is being removed, in at least ${STAFF_REASON_MIN} characters. There will be no membership row left to hold it, so the reason is the record.`;
+}
+
 /**
  * Whether one member of staff may have their roles changed, or be removed from the school.
  *
@@ -500,26 +541,14 @@ export function staffChangePermissionsFor({
     // taking the last leadership role away is what the service refuses.
     canChangeRoles: true,
     canRemove: !lastLeader,
-    blockedReason: lastLeader
-      ? "This is the last leadership account that can sign in. Removing it would leave the workspace with nobody able to administer it."
-      : null,
+    // The constant rather than a copy of its first sentence: the second sentence is the one
+    // that says what to do about it, and a screen that shows only the problem is a screen
+    // somebody has to go and ask about.
+    blockedReason: lastLeader ? LAST_LEADER_REMOVAL_REFUSAL : null,
   };
 }
 
 /** The sentence for refusing to take the last leadership role away from the last leader. */
-export const LAST_LEADER_ROLE_REFUSAL =
-  "This is the last leadership account that can sign in, and those roles are what make it one. " +
-  "Give somebody else School administrator or Headteacher first, or ask the platform operator to do it.";
-
-/** The sentence for refusing to remove the last leadership account. */
-export const LAST_LEADER_REMOVAL_REFUSAL =
-  "This is the last leadership account that can sign in. Removing it would leave the workspace with nobody able to administer it. " +
-  "Bring somebody else up first, or ask the platform operator.";
-
-/** The sentence for a guardian, which is the same one the pause path already uses. */
-export const GUARDIAN_NOT_STAFF_REFUSAL =
-  "That account is a parent or guardian, not a member of staff. Manage it from the pupil's record.";
-
 type MembershipForChange = {
   id: string;
   status: string;
@@ -599,15 +628,23 @@ export async function changeStaffRoles(
 
   const before = target.roles.map((row) => row.role);
   if (!before.some((role) => role !== "PARENT")) throw new StaffActionError(400, GUARDIAN_NOT_STAFF_REFUSAL);
+  // The platform is exempt: an operator who happens to be a member of the school they are
+  // administering is acting as the platform, and the platform is the party this refusal sends
+  // everybody else to.
+  if (actingAs === "school" && target.user.id === actorUserId) throw new StaffActionError(400, selfChangeRefusalOf("change"));
 
   // Re-checked here rather than trusted from the form: the roles are the whole payload, and a
   // hand-posted one is how a `PARENT` role would get into a staff directory.
   const wanted = rolesInOrder(input.wantedRoles.filter((role) => STAFF_ASSIGNABLE_ROLES.includes(role)));
-  if (wanted.length === 0) {
-    throw new StaffActionError(400, "Choose at least one role. An account with no roles can sign in and see nothing, which helps nobody.");
-  }
+  // The unknown-role refusal comes first, and the two are not interchangeable. Somebody who
+  // posted `PARENT` chose a role; telling them they chose none is a sentence about a different
+  // mistake, and the one that names the roles a school employs is the one that ends the
+  // conversation. An empty list is the only case the second sentence is true of.
   if (wanted.length !== new Set(input.wantedRoles).size) {
     throw new StaffActionError(400, `Choose from the roles a school employs: ${roleSentenceOf(STAFF_ASSIGNABLE_ROLES)}.`);
+  }
+  if (wanted.length === 0) {
+    throw new StaffActionError(400, "Choose at least one role. An account with no roles can sign in and see nothing, which helps nobody.");
   }
 
   // A guardian's access belongs to the pupil's record, so this editor never takes it away.
@@ -792,11 +829,10 @@ export async function removeStaffMembership(
 
   const before = target.roles.map((row) => row.role);
   if (!before.some((role) => role !== "PARENT")) throw new StaffActionError(400, GUARDIAN_NOT_STAFF_REFUSAL);
+  if (target.user.id === actorUserId) throw new StaffActionError(400, selfChangeRefusalOf("remove"));
 
   const reasonText = input.reason.trim();
-  if (reasonText.length < STAFF_REASON_MIN) {
-    throw new StaffActionError(400, `Say why this account is being removed, in at least ${STAFF_REASON_MIN} characters. There will be no membership row left to hold it, so the reason is the record.`);
-  }
+  if (reasonText.length < STAFF_REASON_MIN) throw new StaffActionError(400, removalReasonSentenceOf());
   if (reasonText.length > STAFF_REASON_MAX) {
     throw new StaffActionError(400, `Keep the reason under ${STAFF_REASON_MAX} characters.`);
   }

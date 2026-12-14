@@ -21,7 +21,8 @@ import {
 } from "lucide-react";
 import { buttonClassName } from "@/components/ui/button";
 import { formatGhanaDate } from "@/lib/format";
-import type { StaffMember, StaffWorkspaceData } from "@/server/services/staff";
+import { ROLE_LABELS } from "@/lib/roles";
+import { STAFF_ASSIGNABLE_ROLES, type StaffMember, type StaffWorkspaceData } from "@/server/services/staff";
 
 /**
  * Who works at this school, what they teach, and the things that have to happen to a
@@ -50,11 +51,19 @@ type Pending =
   | { kind: "reassign-course"; assignmentId: string; label: string; teacherName: string; teacherProfileId: string | null }
   | null;
 
-const roleNames: Record<string, string> = {
-  SCHOOL_ADMIN: "School administrator",
-  HEADTEACHER: "Headteacher",
-  BURSAR: "Bursar",
-  TEACHER: "Teacher",
+/**
+ * What each role is for, in the words the role editor explains itself with.
+ *
+ * The *names* come from `ROLE_LABELS` rather than being written out here a second time: an
+ * audit sentence, a refusal and a pill on the same card that called the same role by two
+ * different names would be three places to keep in step and one place to find out they had
+ * drifted. What is here is the part no sentence needs — what ticking the box lets somebody do.
+ */
+const ROLE_HELP: Record<string, string> = {
+  SCHOOL_ADMIN: "Everything in this workspace, including staff, setup and publishing results.",
+  HEADTEACHER: "Everything in this workspace, including signing off and publishing results.",
+  BURSAR: "Fees, invoices and receipts — and the registers and results screens.",
+  TEACHER: "Their own courses: attendance, marks and the directory.",
 };
 
 function Card({ icon: Icon, title, description, children }: { icon: typeof UsersRound; title: string; description?: string; children: ReactNode }) {
@@ -318,14 +327,7 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
                   onSubmit={(event) => submit(event, { action: "set-staff-roles", membershipId: pending.member.membershipId, roles: chosenRoles })}
                 >
                   <div className="grid gap-2 sm:grid-cols-2">
-                    {(
-                      [
-                        ["SCHOOL_ADMIN", "School administrator", "Everything in this workspace, including staff, setup and publishing results."],
-                        ["HEADTEACHER", "Headteacher", "Everything in this workspace, including signing off and publishing results."],
-                        ["BURSAR", "Bursar / accountant", "Fees, invoices and receipts — and the registers and results screens."],
-                        ["TEACHER", "Teacher", "Their own courses: attendance, marks and the directory."],
-                      ] as Array<[string, string, string]>
-                    ).map(([role, label, help]) => (
+                    {STAFF_ASSIGNABLE_ROLES.map((role) => (
                       <label key={role} htmlFor={`role-${role}`} className="flex items-start gap-2.5 rounded-xl border border-slate-200 px-3 py-2.5">
                         <input
                           id={`role-${role}`}
@@ -338,8 +340,8 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
                           }
                         />
                         <span className="min-w-0">
-                          <span className="block text-xs font-bold text-slate-800">{label}</span>
-                          <span className="mt-0.5 block text-[10px] leading-4 text-slate-500">{help}</span>
+                          <span className="block text-xs font-bold text-slate-800">{ROLE_LABELS[role]}</span>
+                          <span className="mt-0.5 block text-[10px] leading-4 text-slate-500">{ROLE_HELP[role]}</span>
                         </span>
                       </label>
                     ))}
@@ -477,7 +479,7 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
                           <p className="truncate text-xs font-bold text-slate-800">{member.fullName}{member.isSelf && <span className="ml-1.5 text-[10px] font-semibold text-slate-400">(you)</span>}</p>
                           {member.canSignIn ? <Pill tone="teal">Can sign in</Pill> : <Pill tone="amber">Paused</Pill>}
                           {member.mustChangePassword && <Pill tone="blue">Must change password</Pill>}
-                          {member.roles.map((role) => <Pill key={role} tone="slate">{roleNames[role] ?? role}</Pill>)}
+                          {member.roles.map((role) => <Pill key={role} tone="slate">{ROLE_LABELS[role] ?? role}</Pill>)}
                         </div>
                         <p className="mt-1 truncate text-[10px] text-slate-500">
                           {member.jobTitle || "Teacher"}{member.staffNumber ? ` · Staff no. ${member.staffNumber}` : ""}

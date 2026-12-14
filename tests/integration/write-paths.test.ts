@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Prisma, PrismaClient } from "@prisma/client";
 import type { AuthContext } from "@/lib/auth/context";
+import type { SchoolRole } from "@/lib/roles";
 import { MARKS_IMPORT_COLUMNS, STUDENT_IMPORT_COLUMNS } from "@/server/services/imports";
 import { isPrismaClientGenerated, startAppDatabase, type AppDatabase } from "../helpers/app-database";
 
@@ -3407,6 +3408,510 @@ describe.skipIf(!runSuite)("school write paths, driven through the production ro
         tx.schoolMembership.findFirst({ where: { id: String(paused?.id) }, select: { status: true } }),
       );
       expect(unchanged?.status).toBe("SUSPENDED");
+    });
+  });
+
+  /**
+   * What somebody at the school is, and taking them out of it.
+   *
+   * Both were gaps that ended in database surgery. Promoting a teacher to headteacher had no
+   * API at all — the user guide said to ask the platform operator, who had no screen for it
+   * either — and a membership was never deleted, so an account created by mistake stayed in
+   * the directory forever with a pause on it and a seat taken.
+   *
+   * The removals here are mostly refusals, and that is the shape of the feature: a member of
+   * staff who has done anything at all cannot be removed, because everything they wrote points
+   * back at their membership with `ON DELETE RESTRICT` and the records are worth more than the
+   * tidy directory. What is left is the honest case — an account that never did anything.
+   */
+  describe("the rest of the staff lifecycle", () => {
+    const lifeSchool: Json = {};
+    /** Keyed by the name the fixture gave them, so a step can say who it means. */
+    const staff: Record<string, Json> = {};
+
+    const asLifeAdmin = () => signInAs(memberContext(lifeSchool, ["SCHOOL_ADMIN"]));
+
+    function changeRoles(membershipId: unknown, roles: unknown) {
+      return call(staffRoute.POST, post("/api/school/staff", { action: "set-staff-roles", membershipId, roles }));
+    }
+
+    function removeStaff(membershipId: unknown, reason: string) {
+      return call(staffRoute.POST, post("/api/school/staff", { action: "remove-staff", membershipId, reason }));
+    }
+
+    /** The roles a member holds now, read back through the app's own tenant transaction. */
+    function rolesOf(name: string) {
+      return inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembershipRole.findMany({
+          where: { schoolId: String(lifeSchool.id), membershipId: String(staff[name]?.membershipId) },
+          select: { role: true },
+          orderBy: { role: "asc" },
+        }),
+      );
+    }
+
+    /** This block's own audit rows, oldest first, for one action. */
+    function auditOf(action: string) {
+      return inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolAuditLog.findMany({ where: { schoolId: String(lifeSchool.id), action }, orderBy: { createdAt: "asc" } }),
+      );
+    }
+
+    it("builds a school whose staff this block then changes", async () => {
+      const registered = await call(registerRoute.POST, post("/api/schools/register", {
+        schoolName: "Staff Lifecycle Demonstration School",
+        adminName: "Akosua Boateng",
+        email: "akosua.admin@example.com",
+        phone: "0244000401",
+        password: ADMIN_PASSWORD,
+        privacyAccepted: true,
+      }, { "x-forwarded-for": "203.0.113.41" }));
+      expectStatus(registered, 201);
+
+      const created = await adminPrisma.school.findFirstOrThrow({ where: { slug: String(registered.body.schoolCode) } });
+      const rows = await inSchool(created.id, async (tx) => ({
+        user: await tx.user.findUnique({ where: { email: "akosua.admin@example.com" } }),
+        membership: await tx.schoolMembership.findFirst({ where: { schoolId: created.id } }),
+      }));
+      Object.assign(lifeSchool, {
+        id: created.id,
+        name: created.name,
+        slug: created.slug,
+        userId: rows.user?.id,
+        membershipId: rows.membership?.id,
+      });
+      Object.assign(staff, {
+        admin: { fullName: "Akosua Boateng", userId: rows.user?.id, membershipId: rows.membership?.id, teacherProfileId: null },
+      });
+      asLifeAdmin();
+
+      /**
+       * Registration put this school on a trial of the plan the seat block left in the
+       * catalogue, which allows three staff seats — and this block needs six members before it
+       * has done anything. So the school is moved to a plan that fits it first, by hand, which
+       * is exactly what the platform's ledger does: a plan too small for the school on it is
+       * the platform's to put right, and a test that quietly hired around the limit would be
+       * testing a school that cannot exist.
+       */
+      const roomy = await adminPrisma.subscriptionPlan.create({
+        data: {
+          code: "LIFECYCLE-ROOMY",
+          name: "Lifecycle Roomy",
+          monthlyAmount: "10.00",
+          pupilLimit: 500,
+          staffSeatLimit: 50,
+          trialDays: 30,
+          sortOrder: 40,
+        },
+      });
+      await adminPrisma.schoolSubscription.update({ where: { schoolId: created.id }, data: { planId: roomy.id } });
+
+      // Three teachers, hired through the setup route as the school's own administrator would:
+      // one to promote, one to hold a course, one to remove.
+      for (const [name, fullName, email, phone] of [
+        ["promoted", "Kofi Mensah", "kofi.lifecycle@example.com", "0244000402"],
+        ["courseHolder", "Ama Darko", "ama.lifecycle@example.com", "0244000403"],
+        ["mistake", "Yaw Owusu", "yaw.lifecycle@example.com", "0244000404"],
+      ] as Array<[string, string, string, string]>) {
+        const hired = await call(setupRoute.POST, post("/api/school/setup", {
+          action: "create-teacher",
+          fullName,
+          email,
+          phone,
+          staffNumber: "",
+          jobTitle: "Teacher",
+          initialPassword: TEACHER_PASSWORD,
+        }));
+        expectStatus(hired, 200);
+        const member = await inSchool(created.id, (tx) =>
+          tx.schoolMembership.findFirst({
+            where: { schoolId: created.id, user: { email } },
+            select: { id: true, userId: true, teacherProfile: { select: { id: true } } },
+          }),
+        );
+        Object.assign(staff, {
+          [name]: { fullName, userId: member?.userId, membershipId: member?.id, teacherProfileId: member?.teacherProfile?.id ?? null },
+        });
+      }
+
+      // A teacher who is also a pupil's guardian, and a guardian who is not a member of staff
+      // at all. Both hold a membership in the same table, and only one of them is somebody the
+      // school employs — which is the distinction a role editor has to get right.
+      for (const [name, fullName, email, roles] of [
+        ["teacherGuardian", "Abena Osei", "abena.lifecycle@example.com", ["TEACHER", "PARENT"]],
+        ["guardian", "Kwesi Appiah", "kwesi.lifecycle@example.com", ["PARENT"]],
+      ] as Array<[string, string, string, SchoolRole[]]>) {
+        const user = await adminPrisma.user.create({ data: { fullName, email, status: "ACTIVE" } });
+        const membership = await inSchool(created.id, async (tx) => {
+          const made = await tx.schoolMembership.create({ data: { schoolId: created.id, userId: user.id, status: "ACTIVE" } });
+          for (const role of roles) await tx.schoolMembershipRole.create({ data: { schoolId: created.id, membershipId: made.id, role } });
+          return made;
+        });
+        Object.assign(staff, { [name]: { fullName, userId: user.id, membershipId: membership.id, teacherProfileId: null } });
+      }
+
+      expect(Object.values(staff).every((member) => member.membershipId)).toBe(true);
+    });
+
+    it("promotes a teacher to headteacher, which no API could do before", async () => {
+      asLifeAdmin();
+      const result = await changeRoles(staff.promoted.membershipId, ["HEADTEACHER", "TEACHER"]);
+      expectStatus(result, 200);
+      expect(result.body.message).toBe("Kofi Mensah now holds Headteacher and Teacher. Added: Headteacher.");
+      expect(result.body.roles).toEqual(["HEADTEACHER", "TEACHER"]);
+
+      expect((await rolesOf("promoted")).map((row) => row.role)).toEqual(["HEADTEACHER", "TEACHER"]);
+
+      const audit = await auditOf("STAFF_ROLES_CHANGED");
+      expect(audit).toHaveLength(1);
+      expect(audit[0]?.actorUserId).toBe(lifeSchool.userId);
+      expect(audit[0]?.entityType).toBe("SchoolMembershipRole");
+      expect(audit[0]?.entityId).toBe(staff.promoted.membershipId);
+      expect(audit[0]?.details as Json).toMatchObject({
+        source: "staff_directory",
+        staffName: "Kofi Mensah",
+        previousRoles: "Teacher",
+        roles: "Headteacher and Teacher",
+        added: "Headteacher",
+      });
+      // A change the school made for itself says nothing about the platform, and a log that
+      // claimed otherwise would be the log lying about who did what.
+      expect(audit[0]?.details as Json).not.toHaveProperty("changedByPlatform");
+
+      // And the directory reads it back, because that is where the school looks next.
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(directory, 200);
+      const kofi = (directory.body.staff as Json[]).find((member) => member.fullName === "Kofi Mensah");
+      expect(kofi?.roles).toEqual(["HEADTEACHER", "TEACHER"]);
+    });
+
+    it("refuses to take the last leadership role away, or to remove the last leader", async () => {
+      asLifeAdmin();
+      // Kofi is a headteacher from the step above, so two leadership accounts can sign in and
+      // neither is the last one. Pausing Kofi is what makes Akosua the last — and it is done
+      // through the API, because that is how a school actually gets into this state.
+      const paused = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: staff.promoted.membershipId,
+        status: "SUSPENDED",
+        reason: "Away on leave while the school is reorganised.",
+      }));
+      expectStatus(paused, 200);
+
+      /**
+       * The caller here is the account that was just paused, which a real session could not
+       * be: `requireActiveSchoolContext` refuses it at the door. This harness fakes the
+       * session, so the assertion is about the guard itself — defence in depth that has to
+       * hold even if that door were ever relaxed, and the only way to reach a caller who is a
+       * leader the count does not include. From inside a session that can sign in, the last
+       * leader is always the caller, and the self-change refusal below answers first.
+       */
+      signInAs(memberContext({ ...lifeSchool, userId: staff.promoted.userId, membershipId: staff.promoted.membershipId }, ["HEADTEACHER"]));
+
+      const demotion = await changeRoles(staff.admin.membershipId, ["BURSAR"]);
+      expectStatus(demotion, 409);
+      expect(demotion.body.error).toBe(
+        "This is the last leadership account that can sign in, and those roles are what make it one. " +
+          "Give somebody else School administrator or Headteacher first, or ask the platform operator to do it.",
+      );
+      expect((await rolesOf("admin")).map((row) => row.role)).toEqual(["SCHOOL_ADMIN"]);
+
+      const removal = await removeStaff(staff.admin.membershipId, "Nobody is left to run the school.");
+      expectStatus(removal, 409);
+      expect(removal.body.error).toBe(
+        "This is the last leadership account that can sign in. Removing it would leave the workspace with nobody able to administer it. " +
+          "Bring somebody else up first, or ask the platform operator.",
+      );
+      expect(await inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembership.count({ where: { schoolId: String(lifeSchool.id), id: String(staff.admin.membershipId) } }))).toBe(1);
+
+      // Giving the last leader another role is allowed, from the same session that was just
+      // refused twice: the guard is about taking the leadership away, not about touching the
+      // account that holds it. This is why the directory's flag opens the role editor on the
+      // last leader rather than hiding it — only the roles being saved can say whether a
+      // change strands the school.
+      const giving = await changeRoles(staff.admin.membershipId, ["SCHOOL_ADMIN", "HEADTEACHER"]);
+      expectStatus(giving, 200);
+      expect(giving.body.message).toBe("Akosua Boateng now holds School administrator and Headteacher. Added: Headteacher.");
+      // PostgreSQL orders an enum by the order it was declared in, not alphabetically, so the
+      // stored pair reads back as the schema lists it. The sentence above is the one that has
+      // to be in the product's own order, and `roleSentenceOf` is what puts it there.
+      expect((await rolesOf("admin")).map((row) => row.role)).toEqual(["SCHOOL_ADMIN", "HEADTEACHER"]);
+
+      // Bringing the paused leader back is always allowed, including by the leader who is now
+      // the only one standing: the guard must never be the reason a stranded school cannot be
+      // recovered.
+      asLifeAdmin();
+      const restored = await call(staffRoute.POST, post("/api/school/staff", {
+        action: "set-staff-status",
+        membershipId: staff.promoted.membershipId,
+        status: "ACTIVE",
+      }));
+      expectStatus(restored, 200);
+    });
+
+    it("refuses to let an administrator change their own roles from here", async () => {
+      asLifeAdmin();
+      // Kofi holds Headteacher and Teacher from the steps above and can sign in again, so the
+      // refusal below is about changing your own account and not about being the last leader —
+      // two different rules with two different sentences, and this test is about the first.
+      expect((await rolesOf("promoted")).map((row) => row.role)).toEqual(["HEADTEACHER", "TEACHER"]);
+
+      signInAs(memberContext({ ...lifeSchool, userId: staff.promoted.userId, membershipId: staff.promoted.membershipId }, ["HEADTEACHER"]));
+      const self = await changeRoles(staff.promoted.membershipId, ["BURSAR"]);
+      expectStatus(self, 400);
+      expect(self.body.error).toBe("You cannot change your own account from here. Ask another administrator, or ask the platform operator.");
+      expect((await rolesOf("promoted")).map((row) => row.role)).toEqual(["HEADTEACHER", "TEACHER"]);
+
+      // And the same refusal on the removal, which is the more expensive of the two to get
+      // wrong: it would leave the caller signed in to a workspace with no membership to sign
+      // in through.
+      const selfRemoval = await removeStaff(staff.promoted.membershipId, "I have left the school.");
+      expectStatus(selfRemoval, 400);
+      expect(selfRemoval.body.error).toBe("You cannot remove your own account from here. Ask another administrator, or ask the platform operator.");
+      asLifeAdmin();
+    });
+
+    it("keeps a guardian's access that the role form did not mention", async () => {
+      asLifeAdmin();
+      const result = await changeRoles(staff.teacherGuardian.membershipId, ["BURSAR"]);
+      expectStatus(result, 200);
+      expect(result.body.message).toBe(
+        "Abena Osei now holds Bursar / accountant. Added: Bursar / accountant. No longer: Teacher. " +
+          "Their access as a parent or guardian is untouched, because it belongs to the pupil's record.",
+      );
+      // The reply carries the set as it is stored, guardian's role included.
+      expect(result.body.roles).toEqual(["BURSAR", "PARENT"]);
+      expect((await rolesOf("teacherGuardian")).map((row) => row.role)).toEqual(["BURSAR", "PARENT"]);
+    });
+
+    it("refuses a role a school does not employ, an empty set, and a guardian", async () => {
+      asLifeAdmin();
+      const invented = await changeRoles(staff.courseHolder.membershipId, ["SUPERUSER"]);
+      expectStatus(invented, 400);
+      expect(invented.body.error).toBe(
+        "Choose from the roles a school employs: School administrator, Headteacher, Bursar / accountant and Teacher.",
+      );
+
+      // `PARENT` is a role, so this is the same refusal rather than the empty one: the sender
+      // chose a role, and the sentence that names the roles a school employs is the useful one.
+      const guardianRole = await changeRoles(staff.courseHolder.membershipId, ["PARENT"]);
+      expectStatus(guardianRole, 400);
+      expect(guardianRole.body.error).toMatch(/^Choose from the roles a school employs/);
+
+      const none = await changeRoles(staff.courseHolder.membershipId, []);
+      expectStatus(none, 400);
+      expect(none.body.error).toBe("Choose at least one role. An account with no roles can sign in and see nothing, which helps nobody.");
+
+      const guardian = await changeRoles(staff.guardian.membershipId, ["TEACHER"]);
+      expectStatus(guardian, 400);
+      expect(guardian.body.error).toBe("That account is a parent or guardian, not a member of staff. Manage it from the pupil's record.");
+
+      expect((await rolesOf("courseHolder")).map((row) => row.role)).toEqual(["TEACHER"]);
+      expect((await rolesOf("guardian")).map((row) => row.role)).toEqual(["PARENT"]);
+    });
+
+    it("refuses to remove an account that holds a course, and names the course", async () => {
+      asLifeAdmin();
+      // Give Ama something to teach, through the setup route rather than by hand: a course is
+      // the ordinary thing a member of staff holds, and the refusal has to be about the real
+      // row rather than a fixture that only a test could produce.
+      // A registration creates no year and no classes, so this block makes the three rows a
+      // course is: the year it belongs to, the class, the subject — and then the assignment
+      // that ties them to Ama's teacher record, which is what a removal would cascade away.
+      const [year, madeClass, subject] = await inSchool(String(lifeSchool.id), async (tx) => {
+        const madeYear = await tx.academicYear.create({
+          data: {
+            schoolId: String(lifeSchool.id),
+            name: "2026/2027",
+            startsOn: new Date(`${dayKey(-60)}T00:00:00.000Z`),
+            endsOn: new Date(`${dayKey(300)}T00:00:00.000Z`),
+            status: "ACTIVE",
+          },
+        });
+        const madeClass = await tx.schoolClass.create({ data: { schoolId: String(lifeSchool.id), name: "Basic 1", stream: "A" } });
+        const subject = await tx.subject.create({ data: { schoolId: String(lifeSchool.id), name: "Mathematics", code: "MATH" } });
+        return [madeYear, madeClass, subject] as const;
+      });
+      await inSchool(String(lifeSchool.id), (tx) =>
+        tx.classSubjectAssignment.create({
+          data: {
+            schoolId: String(lifeSchool.id),
+            academicYearId: year.id,
+            classId: madeClass.id,
+            subjectId: subject.id,
+            teacherProfileId: String(staff.courseHolder.teacherProfileId),
+          },
+        }),
+      );
+
+      const refused = await removeStaff(staff.courseHolder.membershipId, "Left the school.");
+      expectStatus(refused, 409);
+      expect(refused.body.error).toMatch(/^Ama Darko cannot be removed from this school: 1 course they hold\./);
+      expect(refused.body.error).toMatch(/Move each course to another teacher or remove it first/);
+      expect(refused.body.error).toMatch(/Pause the account instead/);
+      // Nothing was deleted to make the removal possible — the course is still hers.
+      const still = await inSchool(String(lifeSchool.id), (tx) =>
+        tx.classSubjectAssignment.count({ where: { schoolId: String(lifeSchool.id), teacherProfileId: String(staff.courseHolder.teacherProfileId) } }),
+      );
+      expect(still).toBe(1);
+      expect(await inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembership.count({ where: { schoolId: String(lifeSchool.id), id: String(staff.courseHolder.membershipId) } }))).toBe(1);
+    });
+
+    it("refuses to remove an account that recorded a pupil's consent, and counts it", async () => {
+      asLifeAdmin();
+      // The cheapest record that still names its writer: a pupil whose consent this member of
+      // staff recorded. Every "who did it" column in the schema is a composite key back to the
+      // membership with `ON DELETE RESTRICT`, so the database would refuse this deletion too —
+      // the count is read first so the refusal can say what would be lost rather than
+      // translating a foreign-key error into a sentence.
+      const pupil = await inSchool(String(lifeSchool.id), (tx) =>
+        tx.student.create({
+          data: {
+            schoolId: String(lifeSchool.id),
+            admissionNumber: "LIFE-0001",
+            fullName: "Adwoa Mensah",
+            status: "ACTIVE",
+            consentMethod: "SIGNED_FORM",
+            consentCollectedAt: new Date(),
+            consentByMembershipId: String(staff.promoted.membershipId),
+          },
+        }),
+      );
+
+      const refused = await removeStaff(staff.promoted.membershipId, "No longer works here.");
+      expectStatus(refused, 409);
+      expect(refused.body.error).toMatch(/^Kofi Mensah cannot be removed from this school: 1 pupil consent they recorded\./);
+      expect(refused.body.error).toMatch(/What they wrote here is kept and still names them/);
+      expect(refused.body.error).not.toMatch(/Move each course/);
+      expect(await inSchool(String(lifeSchool.id), (tx) =>
+        tx.student.count({ where: { schoolId: String(lifeSchool.id), id: pupil.id } }))).toBe(1);
+    });
+
+    it("refuses to remove a guardian, whose link to a pupil would go with them", async () => {
+      asLifeAdmin();
+      // A `PARENT` role on its own is not a blocker: it is a profile linked to a pupil that
+      // would be cascaded away, taking the pupil's contact with it. So the link is made first,
+      // the way the pupil importer makes it, and the refusal is about the real row.
+      await inSchool(String(lifeSchool.id), async (tx) => {
+        const profile = await tx.parentProfile.create({
+          data: { schoolId: String(lifeSchool.id), membershipId: String(staff.teacherGuardian.membershipId) },
+        });
+        const pupil = await tx.student.create({
+          data: { schoolId: String(lifeSchool.id), admissionNumber: "LIFE-0002", fullName: "Yaa Osei", status: "ACTIVE" },
+        });
+        await tx.studentGuardian.create({
+          data: {
+            schoolId: String(lifeSchool.id),
+            studentId: pupil.id,
+            parentProfileId: profile.id,
+            relationship: "Mother",
+            isPrimary: true,
+          },
+        });
+      });
+
+      const refused = await removeStaff(staff.teacherGuardian.membershipId, "Left the school.");
+      expectStatus(refused, 409);
+      expect(refused.body.error).toBe(
+        "Abena Osei is also a parent or guardian of a pupil at this school, and removing the account would take the pupil's contact with it. " +
+          "Remove them from the pupil's record first, or pause the account instead.",
+      );
+      // Still here, and still linked: nothing was unlinked to make the removal possible.
+      expect(await inSchool(String(lifeSchool.id), (tx) =>
+        tx.parentProfile.count({ where: { schoolId: String(lifeSchool.id), membershipId: String(staff.teacherGuardian.membershipId) } }))).toBe(1);
+      expect(await inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembership.count({ where: { schoolId: String(lifeSchool.id), id: String(staff.teacherGuardian.membershipId) } }))).toBe(1);
+    });
+
+    it("refuses a reason too short to be the record, because it will be the only one", async () => {
+      asLifeAdmin();
+      const refused = await removeStaff(staff.mistake.membershipId, "No");
+      expectStatus(refused, 400);
+      // The removal's own sentence rather than the pause one: a pause is written onto a row
+      // that stays in the directory, while a removal takes the row with it.
+      expect(refused.body.error).toBe(
+        "Say why this account is being removed, in at least 3 characters. There will be no membership row left to hold it, so the reason is the record.",
+      );
+      expect(await inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembership.count({ where: { schoolId: String(lifeSchool.id), id: String(staff.mistake.membershipId) } }))).toBe(1);
+    });
+
+    it("removes an account that never did anything, keeps the person, and frees the seat", async () => {
+      asLifeAdmin();
+      const seatsBefore = await inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembership.count({ where: { schoolId: String(lifeSchool.id), status: "ACTIVE" } }),
+      );
+
+      const result = await removeStaff(staff.mistake.membershipId, "Created in error: this person never worked here.");
+      expectStatus(result, 200);
+      expect(result.body.message).toBe(
+        "Yaw Owusu was removed from this school and can no longer sign in to it. They held Teacher. " +
+          "Their account is kept — the audit log still names them, and they may be a member of another school.",
+      );
+
+      // The membership is gone, and with it the sign-in and the teacher record that went with
+      // it — but the person is not: the account stays, because the log names it and they may
+      // belong to another school.
+      expect(await inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembership.count({ where: { schoolId: String(lifeSchool.id), id: String(staff.mistake.membershipId) } }))).toBe(0);
+      expect(await adminPrisma.user.count({ where: { email: "yaw.lifecycle@example.com" } })).toBe(1);
+      const seatsAfter = await inSchool(String(lifeSchool.id), (tx) =>
+        tx.schoolMembership.count({ where: { schoolId: String(lifeSchool.id), status: "ACTIVE" } }),
+      );
+      expect(seatsAfter).toBe(seatsBefore - 1);
+
+      // The reason is in the log, because there is no membership row left to hold it.
+      const audit = await auditOf("STAFF_MEMBERSHIP_REMOVED");
+      expect(audit).toHaveLength(1);
+      expect(audit[0]?.actorUserId).toBe(lifeSchool.userId);
+      expect(audit[0]?.entityType).toBe("SchoolMembership");
+      expect(audit[0]?.entityId).toBe(staff.mistake.membershipId);
+      expect(audit[0]?.details as Json).toMatchObject({
+        source: "staff_directory",
+        staffName: "Yaw Owusu",
+        previousRoles: "Teacher",
+        reason: "Created in error: this person never worked here.",
+      });
+
+      // And the directory no longer lists them.
+      const directory = await call(staffRoute.GET, get("/api/school/staff"));
+      expectStatus(directory, 200);
+      expect((directory.body.staff as Json[]).some((member) => member.fullName === "Yaw Owusu")).toBe(false);
+    });
+
+    it("refuses a teacher to change anybody's roles or remove anybody", async () => {
+      signInAs(memberContext(
+        { ...lifeSchool, userId: staff.courseHolder.userId, membershipId: staff.courseHolder.membershipId },
+        ["TEACHER"],
+      ));
+      const roles = await changeRoles(staff.promoted.membershipId, ["BURSAR"]);
+      expectStatus(roles, 403);
+      expect(roles.body.error).toBe("Only a school administrator or headteacher can change staff and classes.");
+
+      const removal = await removeStaff(staff.guardian.membershipId, "A colleague who does not run the school.");
+      expectStatus(removal, 403);
+      expect((await rolesOf("promoted")).map((row) => row.role).sort()).toEqual(["HEADTEACHER", "TEACHER"]);
+    });
+
+    it("refuses a membership belonging to another school", async () => {
+      asLifeAdmin();
+      // Built here rather than borrowed from an earlier block: an id captured in one describe
+      // and used in another goes stale the moment somebody runs this one on its own.
+      const elsewhere = await adminPrisma.school.create({ data: { name: "Another School Entirely", slug: "another-entirely" } });
+      const stranger = await adminPrisma.user.create({ data: { fullName: "Stranger", email: "stranger@another.test", status: "ACTIVE" } });
+      const foreign = await adminPrisma.schoolMembership.create({
+        data: { schoolId: elsewhere.id, userId: stranger.id, status: "ACTIVE" },
+      });
+
+      const roles = await changeRoles(foreign.id, ["BURSAR"]);
+      expectStatus(roles, 404);
+      expect(roles.body.error).toBe("That member of staff does not belong to this school.");
+
+      const removal = await removeStaff(foreign.id, "Not one of ours.");
+      expectStatus(removal, 404);
+      expect(removal.body.error).toBe("That member of staff does not belong to this school.");
     });
   });
 });

@@ -11,6 +11,7 @@ import {
   changeStaffRoles,
   courseLabelOf,
   getStaffWorkspace,
+  removalReasonSentenceOf,
   removeStaffMembership,
   StaffActionError,
   staffPermissionsFor,
@@ -38,6 +39,19 @@ const reason = z
   .min(STAFF_REASON_MIN, `Say why in at least ${STAFF_REASON_MIN} characters, so it can be read back later.`)
   .max(STAFF_REASON_MAX, `Keep the reason under ${STAFF_REASON_MAX} characters.`);
 
+/**
+ * A removal reason, held to a higher sentence than a pause reason.
+ *
+ * The form check runs first, so this is the sentence a headteacher actually reads — which is
+ * why it is the service's own, quoted rather than copied: a removal takes the membership row
+ * with it, so the reason is the only record of why this person is not here any more.
+ */
+const removalReason = z
+  .string()
+  .trim()
+  .min(STAFF_REASON_MIN, removalReasonSentenceOf())
+  .max(STAFF_REASON_MAX, `Keep the reason under ${STAFF_REASON_MAX} characters.`);
+
 const payloadSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("set-staff-status"),
@@ -59,7 +73,7 @@ const payloadSchema = z.discriminatedUnion("action", [
     // a headteacher gets should name the roles rather than the schema.
     roles: z.array(z.string().trim(), { message: "Choose the roles this person holds." }),
   }),
-  z.object({ action: z.literal("remove-staff"), membershipId: id, reason: reason }),
+  z.object({ action: z.literal("remove-staff"), membershipId: id, reason: removalReason }),
   z.object({ action: z.literal("remove-assignment"), assignmentId: id }),
   z.object({ action: z.literal("reassign-course"), assignmentId: id, teacherProfileId: id }),
   z.object({

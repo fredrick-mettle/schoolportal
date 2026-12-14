@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
+import type { SchoolRole } from "@/lib/roles";
 import { isPrismaClientGenerated, startAppDatabase, type AppDatabase } from "../helpers/app-database";
 
 /**
@@ -58,6 +59,14 @@ function get(pathname: string): Request {
   return new Request(`${ORIGIN}${pathname}`, { method: "GET", headers: { origin: ORIGIN } });
 }
 
+function patch(pathname: string, payload: unknown, headers: Record<string, string> = {}): Request {
+  return new Request(`${ORIGIN}${pathname}`, {
+    method: "PATCH",
+    headers: { "content-type": "application/json", origin: ORIGIN, ...headers },
+    body: JSON.stringify(payload),
+  });
+}
+
 async function call(handler: (request: Request) => Promise<Response>, request: Request): Promise<CallResult> {
   const response = await handler(request);
   const text = await response.text();
@@ -106,6 +115,8 @@ describe.skipIf(!runSuite)("the platform subscription ledger, driven through the
   let exportRoute: typeof import("@/app/api/platform/subscriptions/export/route");
   let settingsRoute: typeof import("@/app/api/platform/settings/route");
   let registerRoute: typeof import("@/app/api/schools/register/route");
+  let platformStaffRoute: typeof import("@/app/api/platform/schools/[schoolId]/staff/route");
+  let ledgerServices: typeof import("@/server/services/subscriptions");
 
   /** Ids discovered as the ledger is built, shared by the steps below in order. */
   const platform: Json = {};
@@ -129,6 +140,28 @@ describe.skipIf(!runSuite)("the platform subscription ledger, driven through the
 
   async function send(action: string, payload: Record<string, unknown>) {
     return call(subscriptionsRoute.POST, post("/api/platform/subscriptions", { action, ...payload }));
+  }
+
+  /**
+   * For the routes here that take a path parameter, as Next.js passes it.
+   *
+   * Written out rather than reusing `call`, because a route with a context reads the school's
+   * id from it: handing `call` a handler that expects two arguments would silently invoke it
+   * with one, and the test would then be asserting what the route does with `undefined` as the
+   * school it was asked about.
+   */
+  async function callWith<C>(handler: (request: Request, context: C) => Promise<Response>, request: Request, context: C): Promise<CallResult> {
+    const response = await handler(request, context);
+    const text = await response.text();
+    let body: Json = {};
+    if (text) {
+      try {
+        body = JSON.parse(text) as Json;
+      } catch {
+        body = { text };
+      }
+    }
+    return { status: response.status, body };
   }
 
   async function workspace() {
@@ -174,6 +207,8 @@ describe.skipIf(!runSuite)("the platform subscription ledger, driven through the
     exportRoute = await import("@/app/api/platform/subscriptions/export/route");
     settingsRoute = await import("@/app/api/platform/settings/route");
     registerRoute = await import("@/app/api/schools/register/route");
+    platformStaffRoute = await import("@/app/api/platform/schools/[schoolId]/staff/route");
+    ledgerServices = await import("@/server/services/subscriptions");
 
     const administrator = await adminPrisma.user.create({
       data: { fullName: "Platform Administrator", email: "platform.subscriptions@example.com", status: "ACTIVE" },
@@ -1008,6 +1043,444 @@ describe.skipIf(!runSuite)("the platform subscription ledger, driven through the
       expect(view?.subscription).toBeNull();
       expect(view?.pupilHeadroom).toBeNull();
       expect(ledger.planForNewSchools).toBeNull();
+    });
+  });
+
+  /**
+   * Moving a school between plans by hand, and what the platform is told when the plan it
+   * chose does not fit the school it chose it for.
+   *
+   * The move itself has always worked from the ledger. What it never did was ask whether the
+   * school fits: an operator could put a school of 600 pupils on a plan for 200 and get back
+   * "was updated: plan Standard → Starter", with the consequence arriving a week later as a
+   * headteacher's refusal that blames the headteacher. These tests pin the count, the sentence
+   * and the fact that the move still happens — because a plan too small is the platform's to
+   * put right, and refusing the move would mean a school that has outgrown its plan could
+   * never be moved to a cheaper one.
+   */
+  describe("moving a school between plans by hand", () => {
+    const fitSchool: Json = {};
+    const tiny: Json = {};
+    const roomy: Json = {};
+
+    /** The school's own reading of its entitlement, through the app's transaction type. */
+    function entitlementOf(schoolId: unknown) {
+      return adminPrisma.$transaction((tx) => ledgerServices.getSchoolEntitlement(tx, String(schoolId)));
+    }
+
+    function directoryOf() {
+      return adminPrisma.$transaction((tx) => ledgerServices.getPlatformSchoolDirectory(tx));
+    }
+
+    it("counts the school it is about to move, and says nothing when the plan fits", async () => {
+      const created = await adminPrisma.school.create({ data: { name: "Fit Demonstration School", slug: "fit-demo" } });
+      Object.assign(fitSchool, { id: created.id, name: created.name });
+      // Three pupils and two staff, written by the harness: this block is about what a move
+      // does to a school that already has people in it, not about admitting them.
+      for (const [index, fullName] of ["Efua Danquah", "Yaw Boateng"].entries()) {
+        const user = await adminPrisma.user.create({ data: { fullName, email: `fit.staff${index}@example.com`, status: "ACTIVE" } });
+        const membership = await adminPrisma.schoolMembership.create({ data: { schoolId: created.id, userId: user.id, status: "ACTIVE" } });
+        await adminPrisma.schoolMembershipRole.create({
+          data: { schoolId: created.id, membershipId: membership.id, role: index === 0 ? "SCHOOL_ADMIN" : "TEACHER" },
+        });
+      }
+      for (const index of [1, 2, 3]) {
+        await adminPrisma.student.create({
+          data: { schoolId: created.id, admissionNumber: `FIT-${index}`, fullName: `Fit Pupil ${index}`, status: "ACTIVE" },
+        });
+      }
+
+      const made = await send("create-plan", {
+        code: "roomy",
+        name: "Roomy",
+        monthlyAmount: "900",
+        pupilLimit: "500",
+        staffSeatLimit: "20",
+        trialDays: "30",
+        sortOrder: "20",
+      });
+      expectStatus(made, 201);
+      Object.assign(roomy, { id: String(made.body.planId) });
+
+      const result = await send("put-school-on-plan", { schoolId: fitSchool.id, planId: roomy.id, status: "ACTIVE" });
+      expectStatus(result, 200);
+      expect(result.body.message).toBe("Fit Demonstration School was put on Roomy (ROOMY) as active, 30 days left.");
+      expect((result.body.fit as Json).fits).toBe(true);
+      expect((result.body.fit as Json).sentence).toBeNull();
+
+      const audit = await auditRows("SCHOOL_SUBSCRIPTION_STARTED");
+      const row = audit.find((entry) => (entry.details as Json).school === "Fit Demonstration School");
+      // No overflow keys at all, rather than zeros: a detail nobody wrote is different from a
+      // detail that says nothing happened, and the log reads better without the noise.
+      expect(row?.details as Json).not.toHaveProperty("pupilsOver");
+      expect(row?.details as Json).not.toHaveProperty("seatsOver");
+    });
+
+    it("moves a school onto a plan too small for it, and says exactly what it is over", async () => {
+      const made = await send("create-plan", {
+        code: "tiny",
+        name: "Tiny",
+        monthlyAmount: "50",
+        pupilLimit: "2",
+        staffSeatLimit: "1",
+        trialDays: "30",
+        sortOrder: "21",
+      });
+      expectStatus(made, 201);
+      Object.assign(tiny, { id: String(made.body.planId) });
+
+      const result = await send("put-school-on-plan", { schoolId: fitSchool.id, planId: tiny.id });
+      // Made, not refused. The status code is the point of this assertion: a 409 here would
+      // mean an operator cannot move a school down, which is a decision the platform is
+      // entitled to make.
+      expectStatus(result, 200);
+      expect(result.body.message).toBe(
+        "Fit Demonstration School was updated: plan Roomy → Tiny. " +
+          "Fit Demonstration School does not fit Tiny: 3 active pupils where the plan allows 2, and 2 active staff where the plan allows 1. " +
+          "Nothing is locked out by this, so raise the plan's limits or move the school to a plan that fits.",
+      );
+      expect(result.body.fit as Json).toMatchObject({ pupilsOver: 1, seatsOver: 1, fits: false });
+
+      // The move happened: what the reply warned about is the state the school is now in.
+      const stored = await adminPrisma.schoolSubscription.findUniqueOrThrow({ where: { schoolId: String(fitSchool.id) } });
+      expect(stored.planId).toBe(tiny.id);
+
+      const audit = await auditRows("SCHOOL_SUBSCRIPTION_CHANGED");
+      const row = audit.find((entry) => (entry.details as Json).school === "Fit Demonstration School");
+      expect(row?.actorUserId).toBe(platform.id);
+      expect(row?.details as Json).toMatchObject({ planCode: "TINY", changes: "plan Roomy → Tiny", pupilsOver: 1, seatsOver: 1 });
+    });
+
+    it("lets the school read that it is over, and who can put it right", async () => {
+      const entitlement = await entitlementOf(fitSchool.id);
+      expect(entitlement).not.toBeNull();
+      expect(entitlement?.isOverLimit).toBe(true);
+      expect(entitlement?.pupilsOver).toBe(1);
+      expect(entitlement?.seatsOver).toBe(1);
+      // Floored at zero rather than negative: a screen that says "room for -1 pupils" is not a
+      // sentence anybody can act on, which is why the overflow is kept beside it.
+      expect(entitlement?.pupilHeadroom).toBe(0);
+      expect(entitlement?.seatHeadroom).toBe(0);
+      expect(entitlement?.overLimitSentence).toMatch(/^Tiny is smaller than this school right now — 3 active pupils where the plan allows 2, and 2 active staff where the plan allows 1\./);
+      expect(entitlement?.overLimitSentence).toMatch(/Nothing here is locked/);
+      expect(entitlement?.overLimitSentence).toMatch(/Ask the platform team to move this school to a plan that fits/);
+      // The plan sentence is still the plan sentence: being over does not replace what the
+      // school is on, it adds to it.
+      expect(entitlement?.sentence).toMatch(/^You are on the Tiny plan/);
+      expect(entitlement?.sentence).not.toMatch(/does not fit/);
+    });
+
+    it("lists every school with what it is on and whether it fits", async () => {
+      const directory = await directoryOf();
+      // Every school the suite has made, not just this block's: the directory is the screen an
+      // operator reads to find the schools that need moving.
+      expect(directory.length).toBeGreaterThanOrEqual(3);
+
+      const row = directory.find((entry) => entry.id === fitSchool.id);
+      expect(row).toMatchObject({
+        name: "Fit Demonstration School",
+        slug: "fit-demo",
+        planName: "Tiny",
+        planCode: "TINY",
+        pupilCount: 3,
+        seatCount: 2,
+        membershipCount: 2,
+      });
+      expect(row?.fit).toMatchObject({ pupilLimit: 2, seatLimit: 1, pupilsOver: 1, seatsOver: 1, fits: false });
+      expect(row?.fit?.sentence).toMatch(/does not fit Tiny/);
+
+      // A school nobody has put on a plan has no fit to report, and says so with `null` rather
+      // than with zeros that would read as a plan allowing nothing.
+      const unplanned = directory.find((entry) => entry.id === schoolTwo.id);
+      expect(unplanned?.planId).toBeNull();
+      expect(unplanned?.fit).toBeNull();
+      expect(unplanned?.periodEndsAtLabel).toBeNull();
+    });
+
+    it("moves the school back onto a plan that fits, and stops saying it is over", async () => {
+      const result = await send("put-school-on-plan", { schoolId: fitSchool.id, planId: roomy.id });
+      expectStatus(result, 200);
+      expect(result.body.message).toBe("Fit Demonstration School was updated: plan Tiny → Roomy.");
+      expect((result.body.fit as Json).fits).toBe(true);
+
+      const entitlement = await entitlementOf(fitSchool.id);
+      expect(entitlement?.isOverLimit).toBe(false);
+      expect(entitlement?.overLimitSentence).toBeNull();
+      expect(entitlement?.pupilHeadroom).toBe(497);
+      expect(entitlement?.seatHeadroom).toBe(18);
+    });
+  });
+
+  /**
+   * The platform's one change to a school's staff: who holds which role.
+   *
+   * This is the screen every school-side refusal points at and that did not exist. A school
+   * may not demote its own last leadership account, because a workspace nobody can administer
+   * cannot be recovered from inside itself — so the platform may, since it has a way back in
+   * that the school does not. What it may not do is do it quietly: the change lands in the
+   * school's own log marked as the platform's, and in the platform's with the operator named.
+   */
+  describe("what the platform may change about a school's staff", () => {
+    const roleSchool: Json = {};
+    /** Keyed by the name the fixture gave them, so a step can say who it means. */
+    const members: Record<string, Json> = {};
+
+    function staffPath(schoolId: unknown) {
+      return `/api/platform/schools/${String(schoolId)}/staff`;
+    }
+
+    function readStaff(schoolId: unknown) {
+      return callWith(platformStaffRoute.GET, get(staffPath(schoolId)), { params: Promise.resolve({ schoolId: String(schoolId) }) });
+    }
+
+    function changeRoles(schoolId: unknown, membershipId: unknown, roles: unknown) {
+      return callWith(
+        platformStaffRoute.PATCH,
+        patch(staffPath(schoolId), { membershipId, roles }),
+        { params: Promise.resolve({ schoolId: String(schoolId) }) },
+      );
+    }
+
+    /** The roles a member holds now, read back through the harness. */
+    function rolesOf(name: string) {
+      return adminPrisma.schoolMembershipRole.findMany({
+        where: { schoolId: String(roleSchool.id), membershipId: String(members[name]?.membershipId) },
+        select: { role: true },
+        orderBy: { role: "asc" },
+      });
+    }
+
+    it("refuses to show a school's staff to anybody who is not the platform", async () => {
+      // Four members: the only leadership account, an ordinary teacher, a teacher who is also
+      // a pupil's guardian, and a guardian who is not a member of staff at all. The last two
+      // are the ones a role editor has to get right, because both hold a membership in the
+      // same table and only one of them is somebody the school employs.
+      const created = await adminPrisma.school.create({ data: { name: "Role Change Demonstration School", slug: "role-demo" } });
+      Object.assign(roleSchool, { id: created.id, name: created.name });
+      for (const [name, fullName, roles] of [
+        ["admin", "Nana Adjei", ["SCHOOL_ADMIN"]],
+        ["teacher", "Kofi Mensah", ["TEACHER"]],
+        ["teacherGuardian", "Abena Osei", ["TEACHER", "PARENT"]],
+        ["guardian", "Kwesi Appiah", ["PARENT"]],
+        // Typed as roles rather than as words: the fixture writes them straight into
+        // `SchoolMembershipRole`, and a cast at that end would hide a role nobody employs.
+      ] as Array<[string, string, SchoolRole[]]>) {
+        const user = await adminPrisma.user.create({ data: { fullName, email: `${name}@role-demo.example.com`, status: "ACTIVE" } });
+        const membership = await adminPrisma.schoolMembership.create({ data: { schoolId: created.id, userId: user.id, status: "ACTIVE" } });
+        for (const role of roles) {
+          await adminPrisma.schoolMembershipRole.create({ data: { schoolId: created.id, membershipId: membership.id, role } });
+        }
+        Object.assign(members, { [name]: { userId: user.id, membershipId: membership.id, fullName, roles } });
+      }
+
+      signOut();
+      const anonymous = await readStaff(roleSchool.id);
+      expectStatus(anonymous, 403);
+      expect(anonymous.body.error).toBe("Platform administrator access is required.");
+
+      // A signed-in school member is not the platform either, however senior they are in their
+      // own workspace.
+      session.user = { id: String(members.admin.userId), email: "admin@role-demo.example.com", isPlatformAdmin: false, mustChangePassword: false };
+      const schoolMember = await readStaff(roleSchool.id);
+      expectStatus(schoolMember, 403);
+
+      // Nor is an operator who has not chosen their own password yet.
+      session.user = { id: String(platform.id), email: String(platform.email), isPlatformAdmin: true, mustChangePassword: true };
+      const provisional = await readStaff(roleSchool.id);
+      expectStatus(provisional, 403);
+      signInAsPlatform();
+    });
+
+    it("reads a school's staff, with the roles each holds and whether they can sign in", async () => {
+      const result = await readStaff(roleSchool.id);
+      expectStatus(result, 200);
+      expect(result.body.schoolName).toBe("Role Change Demonstration School");
+      expect(result.body.counts as Json).toEqual({ members: 4, canSignIn: 4, activeLeaders: 1 });
+      // The roles an operator may give, with the labels the school's own screen uses: one set
+      // of words, so the platform's form and the school's pills cannot disagree.
+      expect(result.body.assignableRoles as Array<Json>).toEqual([
+        { role: "SCHOOL_ADMIN", label: "School administrator" },
+        { role: "HEADTEACHER", label: "Headteacher" },
+        { role: "BURSAR", label: "Bursar / accountant" },
+        { role: "TEACHER", label: "Teacher" },
+      ]);
+
+      const staff = result.body.staff as Array<Json>;
+      const admin = staff.find((row) => row.fullName === "Nana Adjei");
+      expect(admin).toMatchObject({ roles: ["SCHOOL_ADMIN"], isLeadership: true, canSignIn: true, isLastActiveLeader: true, isGuardianToo: false });
+      const guardian = staff.find((row) => row.fullName === "Kwesi Appiah");
+      expect(guardian).toMatchObject({ roles: ["PARENT"], isLeadership: false, isGuardianToo: true });
+      const both = staff.find((row) => row.fullName === "Abena Osei");
+      expect(both).toMatchObject({ roles: ["TEACHER", "PARENT"], isGuardianToo: true, isLastActiveLeader: false });
+    });
+
+    it("promotes a teacher to headteacher, which used to mean editing the database", async () => {
+      const result = await changeRoles(roleSchool.id, members.teacher.membershipId, ["HEADTEACHER", "TEACHER"]);
+      expectStatus(result, 200);
+      expect(result.body.message).toBe("Kofi Mensah now holds Headteacher and Teacher. Added: Headteacher.");
+      expect(result.body.roles).toEqual(["HEADTEACHER", "TEACHER"]);
+
+      const stored = await rolesOf("teacher");
+      expect(stored.map((row) => row.role).sort()).toEqual(["HEADTEACHER", "TEACHER"]);
+
+      // Both logs. The school's own, so a headteacher who finds a colleague promoted can read
+      // who did it and that it was not somebody inside the school.
+      const schoolLog = await adminPrisma.schoolAuditLog.findMany({
+        where: { schoolId: String(roleSchool.id), action: "STAFF_ROLES_CHANGED" },
+        orderBy: { createdAt: "desc" },
+      });
+      expect(schoolLog).toHaveLength(1);
+      expect(schoolLog[0]?.actorUserId).toBe(platform.id);
+      expect(schoolLog[0]?.entityType).toBe("SchoolMembershipRole");
+      expect(schoolLog[0]?.entityId).toBe(members.teacher.membershipId);
+      expect(schoolLog[0]?.details as Json).toMatchObject({
+        source: "platform_schools",
+        changedByPlatform: true,
+        staffName: "Kofi Mensah",
+        previousRoles: "Teacher",
+        roles: "Headteacher and Teacher",
+        added: "Headteacher",
+      });
+
+      // And the platform's, so an operator's decisions about another school's staff are
+      // attributable to them by name.
+      const platformLog = await auditRows("PLATFORM_STAFF_ROLES_CHANGED");
+      expect(platformLog).toHaveLength(1);
+      expect(platformLog[0]?.actorUserId).toBe(platform.id);
+      expect(platformLog[0]?.details as Json).toMatchObject({ staffName: "Kofi Mensah", roles: "Headteacher and Teacher" });
+      expect(platformLog[0]?.details as Json).not.toHaveProperty("leavesNoLeadership");
+    });
+
+    it("keeps a guardian's access that the form did not mention", async () => {
+      const result = await changeRoles(roleSchool.id, members.teacherGuardian.membershipId, ["BURSAR"]);
+      expectStatus(result, 200);
+      expect(result.body.message).toBe(
+        "Abena Osei now holds Bursar / accountant. Added: Bursar / accountant. No longer: Teacher. " +
+          "Their access as a parent or guardian is untouched, because it belongs to the pupil's record.",
+      );
+      // The reply carries the set as it is now stored, guardian's role included: it is the
+      // answer to "what does this person hold", and a reply that listed only the staff roles
+      // would be a second, shorter truth about the same row.
+      expect(result.body.roles).toEqual(["BURSAR", "PARENT"]);
+      expect((await rolesOf("teacherGuardian")).map((row) => row.role).sort()).toEqual(["BURSAR", "PARENT"]);
+    });
+
+    it("refuses a guardian, who is not a member of staff", async () => {
+      const result = await changeRoles(roleSchool.id, members.guardian.membershipId, ["TEACHER"]);
+      expectStatus(result, 400);
+      expect(result.body.error).toBe("That account is a parent or guardian, not a member of staff. Manage it from the pupil's record.");
+      expect((await rolesOf("guardian")).map((row) => row.role)).toEqual(["PARENT"]);
+    });
+
+    it("refuses a set of roles that would not change anything", async () => {
+      const written = (await auditRows("PLATFORM_STAFF_ROLES_CHANGED")).length;
+      const result = await changeRoles(roleSchool.id, members.teacher.membershipId, ["TEACHER", "HEADTEACHER"]);
+      expectStatus(result, 409);
+      expect(result.body.error).toBe("Kofi Mensah already holds Headteacher and Teacher. Nothing was changed.");
+      // A save that changes nothing is either a mistake or a stale form; both are worth saying
+      // out loud rather than answering with a success nobody can tell from a real change. And
+      // nothing was logged: counted as a difference rather than as a total, because the total
+      // depends on how many changes the steps before this one made.
+      expect(await auditRows("PLATFORM_STAFF_ROLES_CHANGED")).toHaveLength(written);
+    });
+
+    it("refuses a role a school does not employ, and an empty set", async () => {
+      const guardianRole = await changeRoles(roleSchool.id, members.teacher.membershipId, ["PARENT"]);
+      expectStatus(guardianRole, 400);
+      expect(guardianRole.body.error).toBe(
+        "Choose from the roles a school employs: School administrator, Headteacher, Bursar / accountant and Teacher.",
+      );
+
+      const none = await changeRoles(roleSchool.id, members.teacher.membershipId, []);
+      expectStatus(none, 400);
+      expect(none.body.error).toBe("Choose at least one role. An account with no roles can sign in and see nothing, which helps nobody.");
+
+      // A hand-posted body is checked against the same list, so the form cannot widen it.
+      const invented = await changeRoles(roleSchool.id, members.teacher.membershipId, ["SUPERUSER"]);
+      expectStatus(invented, 400);
+      expect((await rolesOf("teacher")).map((row) => row.role).sort()).toEqual(["HEADTEACHER", "TEACHER"]);
+    });
+
+    it("refuses a member of staff who belongs to another school", async () => {
+      const written = (await auditRows("PLATFORM_STAFF_ROLES_CHANGED")).length;
+      const result = await changeRoles(schoolTwo.id, members.teacher.membershipId, ["BURSAR"]);
+      expectStatus(result, 404);
+      expect(result.body.error).toBe("That member of staff does not belong to this school.");
+      // And nothing was written anywhere: the refusal is the whole reply.
+      expect((await rolesOf("teacher")).map((row) => row.role).sort()).toEqual(["HEADTEACHER", "TEACHER"]);
+      expect(await auditRows("PLATFORM_STAFF_ROLES_CHANGED")).toHaveLength(written);
+    });
+
+    it("refuses a change posted from another origin, or a body that is not a role form", async () => {
+      const forged = await callWith(
+        platformStaffRoute.PATCH,
+        patch(staffPath(roleSchool.id), { membershipId: members.teacher.membershipId, roles: ["BURSAR"] }, { origin: "https://evil.example" }),
+        { params: Promise.resolve({ schoolId: String(roleSchool.id) }) },
+      );
+      expectStatus(forged, 403);
+      expect(forged.body.error).toMatch(/cross-origin/i);
+
+      const notAnId = await changeRoles(roleSchool.id, "not-a-uuid", ["BURSAR"]);
+      expectStatus(notAnId, 400);
+      expect(notAnId.body.error).toBe("Choose a member of that school's staff.");
+
+      const noRoles = await callWith(
+        platformStaffRoute.PATCH,
+        patch(staffPath(roleSchool.id), { membershipId: members.teacher.membershipId }),
+        { params: Promise.resolve({ schoolId: String(roleSchool.id) }) },
+      );
+      expectStatus(noRoles, 400);
+      expect(noRoles.body.error).toBe("Choose the roles this person should hold.");
+      expect((await rolesOf("teacher")).map((row) => row.role).sort()).toEqual(["HEADTEACHER", "TEACHER"]);
+    });
+
+    it("demotes the last leadership account, which the school itself is refused, and says what it has done", async () => {
+      // Bring the school back to one leadership account, so this is the change a school may
+      // not make for itself rather than an ordinary demotion.
+      const written = (await auditRows("PLATFORM_STAFF_ROLES_CHANGED")).length;
+      const first = await changeRoles(roleSchool.id, members.teacher.membershipId, ["TEACHER"]);
+      expectStatus(first, 200);
+      const reading = await readStaff(roleSchool.id);
+      expect((reading.body.counts as Json).activeLeaders).toBe(1);
+
+      const result = await changeRoles(roleSchool.id, members.admin.membershipId, ["TEACHER"]);
+      expectStatus(result, 200);
+      expect(result.body.message).toBe(
+        "Nana Adjei now holds Teacher. Added: Teacher. No longer: School administrator. " +
+          "Role Change Demonstration School now has no leadership account that can sign in, so nothing can be administered from inside it. " +
+          "Promote somebody else, or suspend the school in Platform → Schools.",
+      );
+
+      // Two more rows than before this step: the teacher brought back down, and the
+      // administrator's demotion. Counted as a difference so the assertion is about what this
+      // step wrote rather than about how the steps before it were ordered.
+      const log = await auditRows("PLATFORM_STAFF_ROLES_CHANGED");
+      expect(log).toHaveLength(written + 2);
+      expect(log[0]?.details as Json).toMatchObject({ staffName: "Nana Adjei", leavesNoLeadership: true });
+      // The one before it is the teacher's demotion, which stranded nobody: there were two
+      // leadership accounts that could sign in at the moment it was made.
+      expect(log[1]?.details as Json).toMatchObject({ staffName: "Kofi Mensah" });
+      expect(log[1]?.details as Json).not.toHaveProperty("leavesNoLeadership");
+
+      // The school's own log says the same thing happened, and that the platform did it.
+      const schoolLog = await adminPrisma.schoolAuditLog.findMany({
+        where: { schoolId: String(roleSchool.id), action: "STAFF_ROLES_CHANGED" },
+        orderBy: { createdAt: "desc" },
+      });
+      expect(schoolLog[0]?.details as Json).toMatchObject({ staffName: "Nana Adjei", changedByPlatform: true });
+
+      // And the platform can put it back, which is the whole reason it is allowed to take it
+      // away: there is always a way in from here.
+      const restored = await changeRoles(roleSchool.id, members.admin.membershipId, ["SCHOOL_ADMIN", "HEADTEACHER"]);
+      expectStatus(restored, 200);
+      expect(String(restored.body.message)).not.toMatch(/no leadership account/);
+      expect((await rolesOf("admin")).map((row) => row.role)).toEqual(["SCHOOL_ADMIN", "HEADTEACHER"]);
+    });
+
+    it("reads a school that is not on this platform as missing, rather than as empty", async () => {
+      const result = await readStaff("11111111-1111-4111-8111-111111111111");
+      expectStatus(result, 404);
+      expect(result.body.error).toBe("That school is not on this platform.");
     });
   });
 });

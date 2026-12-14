@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { SchoolRole } from "@/lib/roles";
+import { ROLE_LABELS, type SchoolRole } from "@/lib/roles";
 import {
   courseLabelOf,
+  LAST_LEADER_REMOVAL_REFUSAL,
+  LAST_LEADER_ROLE_REFUSAL,
+  roleChangeOf,
+  roleSentenceOf,
+  staffChangePermissionsFor,
+  STAFF_ASSIGNABLE_ROLES,
   STAFF_MANAGE_ROLES,
   STAFF_REASON_MAX,
   STAFF_REASON_MIN,
@@ -128,5 +134,125 @@ describe("naming a course", () => {
 
   it("leaves out a stream the class does not have rather than printing a gap", () => {
     expect(courseLabelOf({ className: "Basic 4", classStream: "", subjectName: "Mathematics" })).toBe("Basic 4 Mathematics");
+  });
+});
+
+/**
+ * What somebody is, and whether they may be taken out of the school.
+ *
+ * Pinned apart from the route for the same reason the pausing rules are: these are the
+ * decisions the screen shows as an absent button, and the sentences they produce are the
+ * product. A role list that reads differently in two places is a directory that argues with
+ * itself.
+ */
+describe("naming a set of roles", () => {
+  it("lists them in the order the product always uses, not the order they were given", () => {
+    // Quoted from `ROLE_LABELS` rather than written out again: what is being pinned here is
+    // the order and the grammar, and a test that also restated the wording would pass while
+    // the labels changed underneath it.
+    expect(roleSentenceOf(["TEACHER", "HEADTEACHER"])).toBe(`${ROLE_LABELS.HEADTEACHER} and ${ROLE_LABELS.TEACHER}`);
+    expect(roleSentenceOf(["PARENT", "SCHOOL_ADMIN", "TEACHER"])).toBe(
+      `${ROLE_LABELS.SCHOOL_ADMIN}, ${ROLE_LABELS.TEACHER} and ${ROLE_LABELS.PARENT}`,
+    );
+    // Given in the reverse of the order they are listed in, and still listed the same way:
+    // two sentences about the same person have to agree.
+    expect(roleSentenceOf(["TEACHER", "BURSAR", "HEADTEACHER", "SCHOOL_ADMIN"])).toBe(
+      roleSentenceOf(["SCHOOL_ADMIN", "HEADTEACHER", "BURSAR", "TEACHER"]),
+    );
+  });
+
+  it("says no roles rather than printing nothing", () => {
+    // An empty string in a sentence reads as a bug; "no roles" reads as a fact.
+    expect(roleSentenceOf([])).toBe("no roles");
+  });
+
+  it("reads one role without a conjunction", () => {
+    expect(roleSentenceOf(["BURSAR"])).toBe(ROLE_LABELS.BURSAR);
+  });
+});
+
+describe("what a set of roles would become", () => {
+  it("separates what is added from what is taken away", () => {
+    expect(roleChangeOf(["TEACHER"], ["HEADTEACHER", "TEACHER"])).toEqual({
+      added: ["HEADTEACHER"],
+      removed: [],
+      unchanged: false,
+    });
+    expect(roleChangeOf(["SCHOOL_ADMIN", "HEADTEACHER"], ["HEADTEACHER"])).toEqual({
+      added: [],
+      removed: ["SCHOOL_ADMIN"],
+      unchanged: false,
+    });
+  });
+
+  it("calls a set that would not change anything unchanged, so the route can refuse it", () => {
+    // Refused rather than silently accepted: a save that changes nothing is either a mistake
+    // or a stale form, and both are worth saying out loud.
+    expect(roleChangeOf(["TEACHER"], ["TEACHER"])).toEqual({ added: [], removed: [], unchanged: true });
+    expect(roleChangeOf(["HEADTEACHER", "TEACHER"], ["TEACHER", "HEADTEACHER"]).unchanged).toBe(true);
+  });
+});
+
+describe("who may have their roles changed or be removed", () => {
+  function changePermissions(overrides: Partial<Parameters<typeof staffChangePermissionsFor>[0]> = {}) {
+    return staffChangePermissionsFor({
+      roles: headteacher,
+      isSelf: false,
+      isLeadershipAccount: false,
+      canSignIn: true,
+      activeLeaders: 1,
+      ...overrides,
+    });
+  }
+
+  it("lets leadership change and remove an ordinary teacher", () => {
+    expect(changePermissions()).toEqual({ canChangeRoles: true, canRemove: true, blockedReason: null });
+  });
+
+  it("gives a teacher and a bursar no control over anybody", () => {
+    expect(changePermissions({ roles: teacher })).toEqual({ canChangeRoles: false, canRemove: false, blockedReason: null });
+    expect(changePermissions({ roles: bursar })).toEqual({ canChangeRoles: false, canRemove: false, blockedReason: null });
+  });
+
+  it("refuses to let anybody change their own account from here", () => {
+    const self = changePermissions({ isSelf: true });
+    expect(self.canChangeRoles).toBe(false);
+    expect(self.canRemove).toBe(false);
+    expect(self.blockedReason).toMatch(/your own account/i);
+  });
+
+  it("lets the role editor open on the last leadership account, because giving a role is safe", () => {
+    // Whether *this* save strands the school depends on the roles being saved, which the flag
+    // cannot know. So the editor opens and the service refuses the demotion itself.
+    const last = changePermissions({ isLeadershipAccount: true, activeLeaders: 1 });
+    expect(last.canChangeRoles).toBe(true);
+    expect(last.canRemove).toBe(false);
+    expect(last.blockedReason).toBe(LAST_LEADER_REMOVAL_REFUSAL);
+  });
+
+  it("lets the last leadership account be removed once somebody else can administer the school", () => {
+    expect(changePermissions({ isLeadershipAccount: true, activeLeaders: 2 }).canRemove).toBe(true);
+  });
+
+  it("does not treat a leadership account that cannot sign in as the last leader", () => {
+    // A paused headteacher is not somebody the school depends on to get back in, so removing
+    // them is not the change that strands it.
+    expect(changePermissions({ isLeadershipAccount: true, canSignIn: false, activeLeaders: 1 }).canRemove).toBe(true);
+  });
+
+  it("names the platform operator in the refusal a school cannot answer for itself", () => {
+    expect(LAST_LEADER_ROLE_REFUSAL).toMatch(/platform/i);
+    expect(LAST_LEADER_REMOVAL_REFUSAL).toMatch(/platform/i);
+  });
+});
+
+describe("the roles a school may be given", () => {
+  it("offers every employed role except the one that belongs to a pupil's record", () => {
+    expect(STAFF_ASSIGNABLE_ROLES).toEqual(["SCHOOL_ADMIN", "HEADTEACHER", "BURSAR", "TEACHER"]);
+    // A guardian's access is created by linking them to a pupil, not by ticking a box in a
+    // staff directory: offering it here would let a headteacher grant somebody access to a
+    // child who is not theirs.
+    expect(STAFF_ASSIGNABLE_ROLES).not.toContain("PARENT");
+    expect(STAFF_ROLES.filter((role) => role !== "PARENT")).toEqual(STAFF_ASSIGNABLE_ROLES);
   });
 });
