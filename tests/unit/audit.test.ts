@@ -215,4 +215,45 @@ describe("audit detail rendering", () => {
     expect(summarizeAuditDetails({ recordedBy: null }).details).toEqual([{ label: "Recorded by", value: "Not recorded" }]);
     expect(summarizeAuditDetails({ skipped: undefined }).details).toEqual([]);
   });
+
+  it("keeps the pair that says who really made a change, however the keys come back", () => {
+    // What a platform role change writes, in the order Postgres hands JSONB back — which is
+    // not the order the service wrote it in, and is the reason the marker cannot be relied
+    // on to arrive early enough to survive the cap.
+    const fromPlatform = {
+      added: "School administrator and Headteacher",
+      roles: "School administrator and Headteacher",
+      source: "platform_schools",
+      removed: "Teacher",
+      staffName: "Mrs Eleanor Addo",
+      previousRoles: "Teacher",
+      changedByPlatform: true,
+    };
+    const { details, omitted } = summarizeAuditDetails(fromPlatform);
+    expect(details).toHaveLength(MAX_AUDIT_DETAIL_PAIRS);
+    expect(omitted).toBe(1);
+    expect(details.map((detail) => detail.label)).toEqual([
+      "Changed by the platform operator",
+      "Added",
+      "Roles now",
+      "Source screen",
+      "No longer holds",
+      "Staff member",
+    ]);
+    expect(details[0]?.value).toBe("Yes");
+
+    // The platform's own log carries the same problem for the other marker: a demotion that
+    // strands a school has to say so, on the row an operator reads.
+    const stranded = summarizeAuditDetails({
+      schoolId: "5eed0000-0000-4000-8000-000000000001",
+      staffName: "Nana Adjei",
+      roles: "Teacher",
+      previousRoles: "Headteacher",
+      added: "Teacher",
+      removed: "Headteacher",
+      leavesNoLeadership: true,
+    });
+    expect(stranded.details[0]).toEqual({ label: "Left the school with no leadership that can sign in", value: "Yes" });
+    expect(stranded.omitted).toBe(1);
+  });
 });

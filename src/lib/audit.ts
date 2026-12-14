@@ -273,7 +273,22 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   removed: "No longer holds",
   keptParentAccess: "Parent or guardian access kept",
   changedByPlatform: "Changed by the platform operator",
+  leavesNoLeadership: "Left the school with no leadership that can sign in",
 };
+
+/**
+ * Pairs a reader must not lose to `MAX_AUDIT_DETAIL_PAIRS`.
+ *
+ * `details` is stored as JSONB, and Postgres does not keep the order the keys were written
+ * in: it re-orders them by length and then alphabetically. So which pair falls off the end
+ * of a long row is not something the writer chooses, and a marker written last would reach
+ * the screen on some rows and not on others. Both of these change what a reader is entitled
+ * to conclude — a school reading its own log has to be able to see that a change came from
+ * the platform operator rather than from a colleague, and an operator reading the platform's
+ * log has to see that the change left a school with nobody who can sign in to lead it — so
+ * they are sorted to the front before the cap is applied.
+ */
+const PINNED_DETAIL_KEYS = new Set(["changedByPlatform", "leavesNoLeadership"]);
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);
 
@@ -356,7 +371,10 @@ export function humanizeScreamingSnake(value: string) {
 export function summarizeAuditDetails(details: unknown, maxPairs = MAX_AUDIT_DETAIL_PAIRS): AuditDetailSummary {
   if (!details || typeof details !== "object" || Array.isArray(details)) return { details: [], omitted: 0 };
 
-  const entries = Object.entries(details as Record<string, unknown>);
+  // Stable, so everything else keeps the order it arrived in and only the pinned pairs move.
+  const entries = Object.entries(details as Record<string, unknown>).sort(
+    ([left], [right]) => Number(PINNED_DETAIL_KEYS.has(right)) - Number(PINNED_DETAIL_KEYS.has(left)),
+  );
   const rendered: AuditDetail[] = [];
   let omitted = 0;
 
