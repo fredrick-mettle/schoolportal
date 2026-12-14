@@ -1,11 +1,12 @@
 "use client";
 
 import type { FormEvent } from "react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Building2, CalendarClock, CreditCard, Download, LoaderCircle, Pencil, Plus, ShieldCheck, Wallet } from "lucide-react";
 import { buttonClassName } from "@/components/ui/button";
 import {
+  planFitOf,
   SUBSCRIPTION_PAYMENT_METHODS,
   SUBSCRIPTION_PAYMENT_METHOD_LABELS,
   SUBSCRIPTION_STATUSES,
@@ -48,7 +49,21 @@ const emptySchoolForm = { planId: "", status: "TRIAL", startedAt: "", currentPer
 
 const emptyPaymentForm = { amount: "", method: "BANK_TRANSFER", reference: "", coversFrom: "", coversTo: "", note: "" };
 
-export function SubscriptionsManager({ workspace: initialWorkspace }: { workspace: SubscriptionWorkspace }) {
+export function SubscriptionsManager({
+  workspace: initialWorkspace,
+  initialSchoolId = null,
+}: {
+  workspace: SubscriptionWorkspace;
+  /**
+   * A school whose form should already be open when this screen loads.
+   *
+   * The platform's school directory links here with the school it was looking at, so an
+   * operator who started from "this school is over its plan" lands on that school's plan form
+   * rather than on a list of 100 rows to find it again in. Read once, on mount: after that the
+   * screen is theirs, and re-opening the same form on every refresh would fight them for it.
+   */
+  initialSchoolId?: string | null;
+}) {
   const router = useRouter();
   const [workspace, setWorkspace] = useState<SubscriptionWorkspace>(initialWorkspace);
   const [busy, setBusy] = useState(false);
@@ -108,6 +123,14 @@ export function SubscriptionsManager({ workspace: initialWorkspace }: { workspac
         : { ...emptyPlanForm, sortOrder: String(workspace.plans.length) },
     );
   }
+
+  useEffect(() => {
+    if (!initialSchoolId) return;
+    const school = workspace.schools.find((row) => row.schoolId === initialSchoolId);
+    if (school) openSchoolForms(school);
+    // Only on mount, and only for the school the link named.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSchoolId]);
 
   /** Fill both school forms from the row as it stands, so an edit starts from the truth. */
   function openSchoolForms(school: SubscriptionSchoolView) {
@@ -458,7 +481,25 @@ export function SubscriptionsManager({ workspace: initialWorkspace }: { workspac
                           {school.staffSeatCount}
                           {school.subscription ? ` of ${school.subscription.staffSeatLimit}` : ""} seats
                         </p>
-                        {school.pupilHeadroom === 0 ? (
+                        {school.subscription &&
+                        (school.pupilCount > school.subscription.pupilLimit ||
+                          school.staffSeatCount > school.subscription.staffSeatLimit) ? (
+                          // Over, not full. The distinction matters because the fix is different:
+                          // a full school has grown into its plan and can be moved up, while an
+                          // over school is on a plan somebody gave it that does not fit, and it
+                          // stays over until the platform changes that.
+                          <p className="mt-0.5 text-[10px] font-bold text-rose-600">
+                            Over its plan:{" "}
+                            {planFitOf({
+                              schoolName: school.schoolName,
+                              planName: school.subscription.planName,
+                              pupilCount: school.pupilCount,
+                              pupilLimit: school.subscription.pupilLimit,
+                              seatCount: school.staffSeatCount,
+                              seatLimit: school.subscription.staffSeatLimit,
+                            }).sentence}
+                          </p>
+                        ) : school.pupilHeadroom === 0 ? (
                           <p className="mt-0.5 text-[10px] font-bold text-rose-600">Full: no pupil can be added</p>
                         ) : school.seatHeadroom === 0 ? (
                           <p className="mt-0.5 text-[10px] font-bold text-rose-600">Every staff seat is taken</p>
@@ -511,6 +552,38 @@ export function SubscriptionsManager({ workspace: initialWorkspace }: { workspac
                           A grace only extends a period: it is time given while a payment is on its way, and it cannot end before the period
                           it extends does.
                         </p>
+                        {(() => {
+                          // The fit of the plan actually chosen, not of the one this school is
+                          // on: an operator moving a school down is the one case where the
+                          // warning has to appear before the click, because after it the school
+                          // is already over and a headteacher is the next person to find out.
+                          const chosen = workspace.plans.find((plan) => plan.id === schoolForm.planId) ?? null;
+                          if (!chosen) return null;
+                          const fit = planFitOf({
+                            schoolName: school.schoolName,
+                            planName: chosen.name,
+                            pupilCount: school.pupilCount,
+                            pupilLimit: chosen.pupilLimit,
+                            seatCount: school.staffSeatCount,
+                            seatLimit: chosen.staffSeatLimit,
+                          });
+                          if (fit.fits) {
+                            return (
+                              <p className="mt-2 rounded-lg border border-teal-100 bg-teal-50 px-3 py-2 text-[11px] leading-5 text-teal-900">
+                                {chosen.name} fits this school today: {school.pupilCount.toLocaleString("en-GH")} of{" "}
+                                {chosen.pupilLimit.toLocaleString("en-GH")} pupils and {school.staffSeatCount} of {chosen.staffSeatLimit}{" "}
+                                staff seats.
+                              </p>
+                            );
+                          }
+                          return (
+                            <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-5 text-amber-900">
+                              <span className="font-bold">This move will put the school over its plan.</span> {fit.sentence} It is
+                              allowed — a school is never locked out by its own subscription — but raise the limits on {chosen.name} or
+                              choose a larger plan if that was not intended.
+                            </p>
+                          );
+                        })()}
                         <div className="mt-3 grid gap-3 sm:grid-cols-2">
                           <label className="block">
                             <span className="field-label">Plan</span>

@@ -64,6 +64,7 @@ export default async function DashboardPage() {
           <p className="leading-6">
             <span className="font-bold">Your plan.</span> {entitlement.sentence} {entitlement.pupilCount.toLocaleString("en-GH")} of {entitlement.pupilLimit.toLocaleString("en-GH")} pupils and {entitlement.seatCount} of {entitlement.seatLimit} staff seats are in use.
             {entitlement.latestPayment && <> The latest payment the platform recorded is {entitlement.latestPayment.number}, covering {entitlement.latestPayment.coversLabel}; {entitlement.recordedTotalLabel} in all.</>}
+            {entitlement.overLimitSentence && <span className="mt-1 block font-semibold text-rose-900">{entitlement.overLimitSentence}</span>}
           </p>
         </div>
       )}

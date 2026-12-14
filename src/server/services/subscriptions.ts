@@ -1010,6 +1010,19 @@ export type SchoolEntitlement = {
   seatHeadroom: number;
   recordedTotalLabel: string;
   latestPayment: { number: string; coversLabel: string } | null;
+  /**
+   * How far the school is over its plan, when it is.
+   *
+   * Headroom above is floored at zero because a screen that says "room for -7 pupils" is not
+   * a sentence anybody can act on; the overflow is kept separately so the school can still be
+   * told that it is over rather than merely that it is full. The two are computed from the
+   * same counts in the same transaction, so they cannot disagree.
+   */
+  pupilsOver: number;
+  seatsOver: number;
+  isOverLimit: boolean;
+  /** `null` when the school fits its plan. */
+  overLimitSentence: string | null;
   /** One sentence for the school's own screen, written from the facts above. */
   sentence: string;
 };
@@ -1034,7 +1047,7 @@ export async function getSchoolEntitlement(
 ): Promise<SchoolEntitlement | null> {
   const subscription = await tx.schoolSubscription.findUnique({
     where: { schoolId },
-    include: { plan: true, payments: { orderBy: { recordedAt: "desc" }, take: 1 } },
+    include: { plan: true, payments: { orderBy: { recordedAt: "desc" }, take: 1 }, school: { select: { name: true } } },
   });
   if (!subscription) return null;
 
@@ -1061,6 +1074,14 @@ export async function getSchoolEntitlement(
   const pupilHeadroom = Math.max(plan.pupilLimit - pupilCount, 0);
   const seatHeadroom = Math.max(plan.staffSeatLimit - seatCount, 0);
   const statusLabel = SUBSCRIPTION_STATUS_LABELS[subscription.status];
+  const fit = planFitOf({
+    schoolName: subscription.school.name,
+    planName: plan.name,
+    pupilCount,
+    pupilLimit: plan.pupilLimit,
+    seatCount,
+    seatLimit: plan.staffSeatLimit,
+  });
 
   // The sentence is assembled from the same facts the numbers are, so it can never disagree
   // with them. A trial that is running says how long it has; a period that has gone by says
@@ -1071,6 +1092,18 @@ export async function getSchoolEntitlement(
     : subscription.status === "TRIAL"
       ? `You are on the ${plan.name} plan, on trial until ${shortDate(periodEndsAt)} — ${period.daysRemaining} day${period.daysRemaining === 1 ? "" : "s"} of it left, with room for ${pupilHeadroom.toLocaleString("en-GH")} more pupils.`
       : `You are on the ${plan.name} plan until ${shortDate(periodEndsAt)}${period.isInGrace ? `, and the platform has given you until ${shortDate(dateKeyFromDate(subscription.graceEndsAt) ?? periodEndsAt)} to settle it` : ""}. Room for ${pupilHeadroom.toLocaleString("en-GH")} more pupils and ${seatHeadroom} more staff seats.`;
+
+  // A school that is over its plan is told so, and told who can move it. Without this the
+  // screen reads "room for 0 more pupils", which is true and useless: the headteacher cannot
+  // tell whether the school is full or the plan is too small, and only the platform can
+  // change the second one.
+  const overLimitSentence = fit.fits
+    ? null
+    : `${plan.name} is smaller than this school right now — ${
+        fit.pupilsOver > 0 ? `${fit.pupilCount.toLocaleString("en-GH")} active pupils where the plan allows ${fit.pupilLimit.toLocaleString("en-GH")}` : ""
+      }${fit.pupilsOver > 0 && fit.seatsOver > 0 ? ", and " : ""}${
+        fit.seatsOver > 0 ? `${fit.seatCount} active staff where the plan allows ${fit.seatLimit}` : ""
+      }. Nothing here is locked: what you have already recorded stays, and pupils and staff already in are not removed. Ask the platform team to move this school to a plan that fits, and until then no new pupil or staff seat can be added.`;
 
   return {
     planName: plan.name,
@@ -1089,6 +1122,10 @@ export async function getSchoolEntitlement(
     seatCount,
     seatLimit: plan.staffSeatLimit,
     seatHeadroom,
+    pupilsOver: fit.pupilsOver,
+    seatsOver: fit.seatsOver,
+    isOverLimit: !fit.fits,
+    overLimitSentence,
     recordedTotalLabel: formatGhs(recorded),
     latestPayment: latest
       ? {
@@ -1101,6 +1138,182 @@ export async function getSchoolEntitlement(
       : null,
     sentence,
   };
+}
+
+/** How far a school is over what its plan allows, in words the operator and the school share. */
+export type PlanFit = {
+  pupilCount: number;
+  pupilLimit: number;
+  seatCount: number;
+  seatLimit: number;
+  /** Zero when the school fits; positive by however much it does not. */
+  pupilsOver: number;
+  seatsOver: number;
+  fits: boolean;
+  /** `null` when the school fits, so nothing has to be said. */
+  sentence: string | null;
+};
+
+/**
+ * Whether a school fits a plan, in numbers and in one sentence.
+ *
+ * Pure, because the same question is asked in three places that must not disagree: when an
+ * operator moves a school between plans, when the platform directory lists every school, and
+ * when a school reads its own entitlement. One function, one wording.
+ *
+ * A school that does not fit is not locked out and nothing here says it should be. A
+ * subscription is the platform's business, so a plan too small for the school it was given is
+ * the platform's omission, and the answer is to move the school or raise the plan — not to
+ * stop a headteacher recording a payment. What this does is make the mismatch visible at the
+ * moment it is created rather than later, as a refusal that blames the school.
+ */
+export function planFitOf(input: {
+  schoolName: string;
+  planName: string;
+  pupilCount: number;
+  pupilLimit: number;
+  seatCount: number;
+  seatLimit: number;
+}): PlanFit {
+  const pupilsOver = Math.max(input.pupilCount - input.pupilLimit, 0);
+  const seatsOver = Math.max(input.seatCount - input.seatLimit, 0);
+  const parts: string[] = [];
+  if (pupilsOver > 0) {
+    parts.push(
+      `${input.pupilCount.toLocaleString("en-GH")} active pupils where the plan allows ${input.pupilLimit.toLocaleString("en-GH")}`,
+    );
+  }
+  if (seatsOver > 0) {
+    parts.push(`${input.seatCount} active staff where the plan allows ${input.seatLimit}`);
+  }
+  return {
+    pupilCount: input.pupilCount,
+    pupilLimit: input.pupilLimit,
+    seatCount: input.seatCount,
+    seatLimit: input.seatLimit,
+    pupilsOver,
+    seatsOver,
+    fits: parts.length === 0,
+    sentence:
+      parts.length === 0
+        ? null
+        : `${input.schoolName} does not fit ${input.planName}: ${parts.join(", and ")}. ` +
+          "Nothing is locked out by this, so raise the plan's limits or move the school to a plan that fits.",
+  };
+}
+
+/** The counts a fit is judged on, read in the caller's transaction so they cannot disagree with it. */
+async function activeCountsOf(tx: TransactionClient, schoolId: string) {
+  const [pupilCount, seatCount] = await Promise.all([
+    tx.student.count({ where: { schoolId, status: "ACTIVE" } }),
+    tx.schoolMembership.count({ where: { schoolId, status: "ACTIVE" } }),
+  ]);
+  return { pupilCount, seatCount };
+}
+
+/** One row of the platform's school directory, with what the school is entitled to. */
+export type PlatformSchoolDirectoryRow = {
+  id: string;
+  name: string;
+  slug: string;
+  status: "ACTIVE" | "SUSPENDED";
+  isDemo: boolean;
+  createdAt: Date;
+  /** Every membership, including paused ones and guardians: how many people belong here. */
+  membershipCount: number;
+  /** Active memberships: the number a plan's seat limit is measured against. */
+  seatCount: number;
+  pupilCount: number;
+  planId: string | null;
+  planName: string | null;
+  planCode: string | null;
+  /** `null` when there is no subscription, which is the platform's omission, not a lockout. */
+  periodEndsAtLabel: string | null;
+  stateLabel: string | null;
+  isLapsed: boolean;
+  fit: PlanFit | null;
+};
+
+/**
+ * Every school, what it is on, and whether it fits.
+ *
+ * Read in a platform context, so all schools are visible at once; four queries however many
+ * schools there are, because a directory of 100 schools must not cost 100 sets of counts. The
+ * counts are grouped per school rather than read per row, and the fit is then computed by the
+ * same `planFitOf` a hand-move uses — so the warning an operator sees before moving a school
+ * and the one they see in the directory afterwards are the same sentence about the same
+ * numbers.
+ */
+export async function getPlatformSchoolDirectory(
+  tx: TransactionClient,
+  { today = accraDateKey() }: { today?: string } = {},
+): Promise<PlatformSchoolDirectoryRow[]> {
+  const schools = await tx.school.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 100,
+    select: {
+      id: true,
+      name: true,
+      slug: true,
+      status: true,
+      isDemo: true,
+      createdAt: true,
+      subscription: { select: { planId: true, status: true, currentPeriodEndsAt: true, graceEndsAt: true, plan: { select: { name: true, code: true, pupilLimit: true, staffSeatLimit: true } } } },
+    },
+  });
+  const ids = schools.map((school) => school.id);
+  if (ids.length === 0) return [];
+
+  const [pupilGroups, seatGroups, memberGroups] = await Promise.all([
+    tx.student.groupBy({ by: ["schoolId"], where: { schoolId: { in: ids }, status: "ACTIVE" }, _count: { _all: true } }),
+    tx.schoolMembership.groupBy({ by: ["schoolId"], where: { schoolId: { in: ids }, status: "ACTIVE" }, _count: { _all: true } }),
+    tx.schoolMembership.groupBy({ by: ["schoolId"], where: { schoolId: { in: ids } }, _count: { _all: true } }),
+  ]);
+  const countOf = (groups: { schoolId: string; _count: { _all: number } }[], schoolId: string) =>
+    groups.find((group) => group.schoolId === schoolId)?._count._all ?? 0;
+
+  return schools.map((school) => {
+    const pupilCount = countOf(pupilGroups, school.id);
+    const seatCount = countOf(seatGroups, school.id);
+    const subscription = school.subscription;
+    const plan = subscription?.plan ?? null;
+    const periodEndsAt = subscription ? (dateKeyFromDate(subscription.currentPeriodEndsAt) ?? today) : null;
+    const period = subscription
+      ? periodOf({
+          status: subscription.status,
+          currentPeriodEndsAt: periodEndsAt ?? today,
+          graceEndsAt: dateKeyFromDate(subscription.graceEndsAt),
+          today,
+        })
+      : null;
+    return {
+      id: school.id,
+      name: school.name,
+      slug: school.slug,
+      status: school.status,
+      isDemo: school.isDemo,
+      createdAt: school.createdAt,
+      membershipCount: countOf(memberGroups, school.id),
+      seatCount,
+      pupilCount,
+      planId: subscription?.planId ?? null,
+      planName: plan?.name ?? null,
+      planCode: plan?.code ?? null,
+      periodEndsAtLabel: periodEndsAt ? shortDate(periodEndsAt) : null,
+      stateLabel: period?.stateLabel ?? null,
+      isLapsed: period?.isLapsed ?? false,
+      fit: plan
+        ? planFitOf({
+            schoolName: school.name,
+            planName: plan.name,
+            pupilCount,
+            pupilLimit: plan.pupilLimit,
+            seatCount,
+            seatLimit: plan.staffSeatLimit,
+          })
+        : null,
+    };
+  });
 }
 
 // ── The platform's record of its own decisions ──────────────────────────────────────────
@@ -1280,7 +1493,7 @@ export type PutSchoolOnPlanInput = {
 export async function putSchoolOnPlan(
   tx: TransactionClient,
   input: PutSchoolOnPlanInput,
-): Promise<{ subscriptionId: string; message: string }> {
+): Promise<{ subscriptionId: string; message: string; fit: PlanFit }> {
   const school = await tx.school.findUnique({ where: { id: input.schoolId }, select: { id: true, name: true } });
   if (!school) throw new SubscriptionActionError("That school is not on this platform.", 404, "schoolId");
 
@@ -1350,6 +1563,27 @@ export async function putSchoolOnPlan(
     notes,
   };
 
+  /**
+   * Whether the school fits the plan it is about to be given, counted in this transaction.
+   *
+   * Counted, not enforced. A move to a plan too small is a mistake an operator can make and
+   * must be able to undo, and refusing it would mean a school that has outgrown its plan
+   * cannot be moved down to one that is cheaper — which is a decision the platform is
+   * entitled to make. So the move happens and the reply says plainly what the school is now
+   * over, naming both counts, so the operator hears it at the moment of the click rather
+   * than from a headteacher whose seat reactivation is refused a week later.
+   */
+  const counts = await activeCountsOf(tx, school.id);
+  const fit = planFitOf({
+    schoolName: school.name,
+    planName: plan.name,
+    pupilCount: counts.pupilCount,
+    pupilLimit: plan.pupilLimit,
+    seatCount: counts.seatCount,
+    seatLimit: plan.staffSeatLimit,
+  });
+  const fitDetails = fit.fits ? {} : { pupilsOver: fit.pupilsOver, seatsOver: fit.seatsOver };
+
   if (existing) {
     // The plan it was on is named as well as the one it is moving to, which needs a second
     // read: the change is the interesting part, and "plan → Standard" says nothing about
@@ -1376,9 +1610,13 @@ export async function putSchoolOnPlan(
       action: "SCHOOL_SUBSCRIPTION_CHANGED",
       entityType: "SchoolSubscription",
       entityId: existing.id,
-      details: { school: school.name, planCode: plan.code, changes: changes.join("; ").slice(0, 500) },
+      details: { school: school.name, planCode: plan.code, changes: changes.join("; ").slice(0, 500), ...fitDetails },
     });
-    return { subscriptionId: existing.id, message: `${school.name} was updated: ${changes.join(", ")}.` };
+    return {
+      subscriptionId: existing.id,
+      message: `${school.name} was updated: ${changes.join(", ")}.${fit.sentence ? ` ${fit.sentence}` : ""}`,
+      fit,
+    };
   }
 
   const created = await tx.schoolSubscription.create({ data: { ...data, schoolId: school.id, createdById: input.actorUserId } });
@@ -1388,11 +1626,12 @@ export async function putSchoolOnPlan(
     action: "SCHOOL_SUBSCRIPTION_STARTED",
     entityType: "SchoolSubscription",
     entityId: created.id,
-    details: { school: school.name, planCode: plan.code, status, periodEndsAt: currentPeriodEndsAt },
+    details: { school: school.name, planCode: plan.code, status, periodEndsAt: currentPeriodEndsAt, ...fitDetails },
   });
   return {
     subscriptionId: created.id,
-    message: `${school.name} was put on ${plan.name} (${plan.code}) as ${SUBSCRIPTION_STATUS_LABELS[status].toLowerCase()}, ${period.stateLabel.toLowerCase()}.`,
+    message: `${school.name} was put on ${plan.name} (${plan.code}) as ${SUBSCRIPTION_STATUS_LABELS[status].toLowerCase()}, ${period.stateLabel.toLowerCase()}.${fit.sentence ? ` ${fit.sentence}` : ""}`,
+    fit,
   };
 }
 

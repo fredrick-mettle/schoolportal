@@ -72,6 +72,11 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   STAFF_MEMBERSHIP_PAUSED: { label: "Staff account paused", group: "setup" },
   STAFF_MEMBERSHIP_REACTIVATED: { label: "Staff account reactivated", group: "setup" },
   STAFF_PROFILE_UPDATED: { label: "Staff details updated", group: "setup" },
+  STAFF_ROLES_CHANGED: { label: "Staff roles changed", group: "setup" },
+  // A removal is the one staff change that leaves no membership row behind to be read later,
+  // so its audit row is the only record that the person was ever here. Grouped with the
+  // pauses and reactivations it sits beside on the screen.
+  STAFF_MEMBERSHIP_REMOVED: { label: "Staff member removed from the school", group: "setup" },
   TEACHER_ASSIGNMENT_REMOVED: { label: "Teacher assignment removed", group: "setup" },
   TEACHER_ASSIGNMENT_REASSIGNED: { label: "Course reassigned to another teacher", group: "setup" },
   STAFF_PASSWORD_RESET: { label: "Staff password reset by leadership", group: "setup" },
@@ -155,6 +160,11 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   // Handing a recorded message to a person is a privileged act: the link inside a
   // password reset message is a credential, so every reveal is attributable.
   PLATFORM_NOTIFICATION_LINK_REVEALED: { label: "Recorded message revealed", group: "platform" },
+  // An operator changing what somebody at a school may do. Written to the platform's log as
+  // well as the school's, because it is the one staff change the school is refused for itself:
+  // demoting its last leadership account. A school that finds that done has to be able to read
+  // that the platform did it, and the platform has to be able to read who did.
+  PLATFORM_STAFF_ROLES_CHANGED: { label: "School staff roles changed by the platform", group: "platform" },
 
   // The platform's own ledger. Every one of these changes what a school is entitled to or
   // what the platform says about money, so none of them may happen without a row here —
@@ -182,6 +192,8 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   SchoolClass: "Class",
   Subject: "Subject",
   TeacherProfile: "Teacher",
+  SchoolMembership: "Staff membership",
+  SchoolMembershipRole: "Staff role",
   ClassSubjectAssignment: "Teaching assignment",
   Student: "Pupil",
   User: "Account",
@@ -255,7 +267,28 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   subscribed: "Schools on a plan",
   payments: "Receipts in the file",
   recordedAmount: "Recorded in all",
+  previousRoles: "Roles before",
+  roles: "Roles now",
+  added: "Added",
+  removed: "No longer holds",
+  keptParentAccess: "Parent or guardian access kept",
+  changedByPlatform: "Changed by the platform operator",
+  leavesNoLeadership: "Left the school with no leadership that can sign in",
 };
+
+/**
+ * Pairs a reader must not lose to `MAX_AUDIT_DETAIL_PAIRS`.
+ *
+ * `details` is stored as JSONB, and Postgres does not keep the order the keys were written
+ * in: it re-orders them by length and then alphabetically. So which pair falls off the end
+ * of a long row is not something the writer chooses, and a marker written last would reach
+ * the screen on some rows and not on others. Both of these change what a reader is entitled
+ * to conclude — a school reading its own log has to be able to see that a change came from
+ * the platform operator rather than from a colleague, and an operator reading the platform's
+ * log has to see that the change left a school with nobody who can sign in to lead it — so
+ * they are sorted to the front before the cap is applied.
+ */
+const PINNED_DETAIL_KEYS = new Set(["changedByPlatform", "leavesNoLeadership"]);
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);
 
@@ -338,7 +371,10 @@ export function humanizeScreamingSnake(value: string) {
 export function summarizeAuditDetails(details: unknown, maxPairs = MAX_AUDIT_DETAIL_PAIRS): AuditDetailSummary {
   if (!details || typeof details !== "object" || Array.isArray(details)) return { details: [], omitted: 0 };
 
-  const entries = Object.entries(details as Record<string, unknown>);
+  // Stable, so everything else keeps the order it arrived in and only the pinned pairs move.
+  const entries = Object.entries(details as Record<string, unknown>).sort(
+    ([left], [right]) => Number(PINNED_DETAIL_KEYS.has(right)) - Number(PINNED_DETAIL_KEYS.has(left)),
+  );
   const rendered: AuditDetail[] = [];
   let omitted = 0;
 

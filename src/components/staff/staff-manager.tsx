@@ -21,7 +21,8 @@ import {
 } from "lucide-react";
 import { buttonClassName } from "@/components/ui/button";
 import { formatGhanaDate } from "@/lib/format";
-import type { StaffMember, StaffWorkspaceData } from "@/server/services/staff";
+import { ROLE_LABELS } from "@/lib/roles";
+import { STAFF_ASSIGNABLE_ROLES, type StaffMember, type StaffWorkspaceData } from "@/server/services/staff";
 
 /**
  * Who works at this school, what they teach, and the things that have to happen to a
@@ -44,15 +45,25 @@ type Pending =
   | { kind: "reactivate"; member: StaffMember }
   | { kind: "edit"; member: StaffMember }
   | { kind: "password"; member: StaffMember }
+  | { kind: "roles"; member: StaffMember }
+  | { kind: "remove"; member: StaffMember }
   | { kind: "remove-course"; assignmentId: string; label: string; teacherName: string; teacherProfileId: string | null }
   | { kind: "reassign-course"; assignmentId: string; label: string; teacherName: string; teacherProfileId: string | null }
   | null;
 
-const roleNames: Record<string, string> = {
-  SCHOOL_ADMIN: "School administrator",
-  HEADTEACHER: "Headteacher",
-  BURSAR: "Bursar",
-  TEACHER: "Teacher",
+/**
+ * What each role is for, in the words the role editor explains itself with.
+ *
+ * The *names* come from `ROLE_LABELS` rather than being written out here a second time: an
+ * audit sentence, a refusal and a pill on the same card that called the same role by two
+ * different names would be three places to keep in step and one place to find out they had
+ * drifted. What is here is the part no sentence needs — what ticking the box lets somebody do.
+ */
+const ROLE_HELP: Record<string, string> = {
+  SCHOOL_ADMIN: "Everything in this workspace, including staff, setup and publishing results.",
+  HEADTEACHER: "Everything in this workspace, including signing off and publishing results.",
+  BURSAR: "Fees, invoices and receipts — and the registers and results screens.",
+  TEACHER: "Their own courses: attendance, marks and the directory.",
 };
 
 function Card({ icon: Icon, title, description, children }: { icon: typeof UsersRound; title: string; description?: string; children: ReactNode }) {
@@ -113,6 +124,9 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
   const [jobTitle, setJobTitle] = useState("");
   const [initialPassword, setInitialPassword] = useState("");
   const [nextTeacherId, setNextTeacherId] = useState("");
+  // The roles the editor will save. A `PARENT` role is never in it: that access belongs to
+  // the pupil's record, and the service keeps it whether or not this list mentions it.
+  const [chosenRoles, setChosenRoles] = useState<string[]>([]);
 
   // Only staff who can sign in and who have a teacher profile can be handed a course.
   const assignableTeachers = data.staff.filter((member) => member.teacherProfileId && member.canSignIn);
@@ -127,6 +141,9 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
     if (next?.kind === "edit") {
       setStaffNumber(next.member.staffNumber ?? "");
       setJobTitle(next.member.jobTitle ?? "");
+    }
+    if (next?.kind === "roles") {
+      setChosenRoles(next.member.roles.filter((role) => role !== "PARENT"));
     }
   }
 
@@ -207,9 +224,11 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
             {entitlement.seatCount} of {entitlement.seatLimit} staff seats filled
           </strong>{" "}
           on the {entitlement.planName} plan.
-          {entitlement.seatHeadroom === 0
-            ? " There is no room for another teacher account: ask the platform team to move the school to a larger plan, or pause the account of somebody who has left."
-            : ` Room for ${entitlement.seatHeadroom} more. Pausing the account of somebody who has left frees one, and bringing an account back takes one.`}
+          {entitlement.seatsOver > 0
+            ? ` This school is ${entitlement.seatsOver} over what its plan allows, which is the platform's to put right: ask them to move it to a larger plan. Nothing already here is removed by being over, but no account can be brought back until a seat is free — pausing or removing somebody who has left frees one.`
+            : entitlement.seatHeadroom === 0
+              ? " There is no room for another teacher account: ask the platform team to move the school to a larger plan, or free a seat by pausing or removing the account of somebody who has left."
+              : ` Room for ${entitlement.seatHeadroom} more. Pausing or removing the account of somebody who has left frees one, and bringing an account back takes one.`}
         </p>
       )}
 
@@ -261,7 +280,23 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
       {tab === "staff" && (
         <div className="mt-4 space-y-4">
           {pending && pending.kind !== "remove-course" && pending.kind !== "reassign-course" && (
-            <Card icon={pending.kind === "password" ? KeyRound : pending.kind === "edit" ? Pencil : pending.kind === "pause" ? Pause : Play} title={`${pending.member.fullName}`} description={describePending(pending)}>
+            <Card
+              icon={
+                pending.kind === "password"
+                  ? KeyRound
+                  : pending.kind === "edit"
+                    ? Pencil
+                    : pending.kind === "roles"
+                      ? ShieldCheck
+                      : pending.kind === "remove"
+                        ? UserRoundX
+                        : pending.kind === "pause"
+                          ? Pause
+                          : Play
+              }
+              title={`${pending.member.fullName}`}
+              description={describePending(pending)}
+            >
               {pending.kind === "pause" && (
                 <form className="grid gap-3" onSubmit={(event) => submit(event, { action: "set-staff-status", membershipId: pending.member.membershipId, status: "SUSPENDED", reason })}>
                   <Field label="Why is this account being paused?" htmlFor="pause-reason" hint={`At least ${data.limits.reasonMin} characters, up to ${data.limits.reasonMax}. It is kept with the account and shown in the activity log, because the person asking may not be the person pausing.`}>
@@ -282,6 +317,82 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
                   </p>
                   <div className="flex flex-wrap gap-2">
                     <button type="submit" disabled={busy} className={buttonClassName("primary", "min-h-10 text-xs")}>{busy ? <LoaderCircle size={15} className="animate-spin" /> : <Play size={15} />} Reactivate this account</button>
+                    <button type="button" disabled={busy} onClick={() => setPending(null)} className={buttonClassName("ghost", "min-h-10 text-xs")}>Cancel</button>
+                  </div>
+                </form>
+              )}
+              {pending.kind === "roles" && (
+                <form
+                  className="grid gap-3"
+                  onSubmit={(event) => submit(event, { action: "set-staff-roles", membershipId: pending.member.membershipId, roles: chosenRoles })}
+                >
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {STAFF_ASSIGNABLE_ROLES.map((role) => (
+                      <label key={role} htmlFor={`role-${role}`} className="flex items-start gap-2.5 rounded-xl border border-slate-200 px-3 py-2.5">
+                        <input
+                          id={`role-${role}`}
+                          type="checkbox"
+                          className="mt-0.5 h-4 w-4 shrink-0"
+                          disabled={busy}
+                          checked={chosenRoles.includes(role)}
+                          onChange={(event) =>
+                            setChosenRoles((current) => (event.target.checked ? [...current, role] : current.filter((held) => held !== role)))
+                          }
+                        />
+                        <span className="min-w-0">
+                          <span className="block text-xs font-bold text-slate-800">{ROLE_LABELS[role]}</span>
+                          <span className="mt-0.5 block text-[10px] leading-4 text-slate-500">{ROLE_HELP[role]}</span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                  {pending.member.isGuardianToo && (
+                    <p className="rounded-xl border border-blue-100 bg-blue-50 px-4 py-3 text-[11px] leading-5 text-blue-900">
+                      This person is also a parent or guardian of a pupil at this school. That access belongs to the pupil&apos;s record, so it is
+                      kept whatever is chosen here and cannot be taken away from this screen.
+                    </p>
+                  )}
+                  <p className="text-[11px] leading-5 text-slate-500">
+                    Roles decide what this person can open and change. Taking School administrator and Headteacher away from the last leadership
+                    account that can sign in is refused, because a workspace nobody can administer cannot be recovered from inside itself — bring
+                    somebody else up first, or ask the platform operator.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="submit" disabled={busy || chosenRoles.length === 0} className={buttonClassName("primary", "min-h-10 text-xs")}>
+                      {busy ? <LoaderCircle size={15} className="animate-spin" /> : <ShieldCheck size={15} />} Save these roles
+                    </button>
+                    <button type="button" disabled={busy} onClick={() => setPending(null)} className={buttonClassName("ghost", "min-h-10 text-xs")}>Cancel</button>
+                  </div>
+                  {chosenRoles.length === 0 && (
+                    <p className="text-[10px] font-semibold text-amber-700">Choose at least one role: an account with no roles can sign in and see nothing.</p>
+                  )}
+                </form>
+              )}
+              {pending.kind === "remove" && (
+                <form className="grid gap-3" onSubmit={(event) => submit(event, { action: "remove-staff", membershipId: pending.member.membershipId, reason })}>
+                  <Field
+                    label="Why is this person being removed?"
+                    htmlFor="remove-reason"
+                    hint={`At least ${data.limits.reasonMin} characters, up to ${data.limits.reasonMax}. There will be no membership row left to hold it, so this reason in the activity log is the only record of why.`}
+                  >
+                    <textarea id="remove-reason" rows={2} className="field-control text-xs" required minLength={data.limits.reasonMin} maxLength={data.limits.reasonMax} value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} placeholder="Created in error: this person never worked here." />
+                  </Field>
+                  <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-[11px] leading-5 text-red-900">
+                    <p className="font-bold">Removing is not pausing.</p>
+                    <p className="mt-1">
+                      The membership goes, so this person can no longer sign in to this school, and their teacher record goes with it. Their account
+                      is kept — the activity log still names them, and they may be a member of another school.
+                    </p>
+                    <p className="mt-1">
+                      It is refused if they hold a course, if they are also a pupil&apos;s parent or guardian, or if anything they wrote here still names
+                      them — a receipt, a mark, a finalized result, a photo, an imported file. Those records are kept and cannot be un-written, so for
+                      somebody who worked here, <strong>pause the account instead</strong>.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="submit" disabled={busy || reason.trim().length < data.limits.reasonMin} className={buttonClassName("danger", "min-h-10 text-xs")}>
+                      {busy ? <LoaderCircle size={15} className="animate-spin" /> : <UserRoundX size={15} />} Remove from this school
+                    </button>
                     <button type="button" disabled={busy} onClick={() => setPending(null)} className={buttonClassName("ghost", "min-h-10 text-xs")}>Cancel</button>
                   </div>
                 </form>
@@ -368,7 +479,7 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
                           <p className="truncate text-xs font-bold text-slate-800">{member.fullName}{member.isSelf && <span className="ml-1.5 text-[10px] font-semibold text-slate-400">(you)</span>}</p>
                           {member.canSignIn ? <Pill tone="teal">Can sign in</Pill> : <Pill tone="amber">Paused</Pill>}
                           {member.mustChangePassword && <Pill tone="blue">Must change password</Pill>}
-                          {member.roles.map((role) => <Pill key={role} tone="slate">{roleNames[role] ?? role}</Pill>)}
+                          {member.roles.map((role) => <Pill key={role} tone="slate">{ROLE_LABELS[role] ?? role}</Pill>)}
                         </div>
                         <p className="mt-1 truncate text-[10px] text-slate-500">
                           {member.jobTitle || "Teacher"}{member.staffNumber ? ` · Staff no. ${member.staffNumber}` : ""}
@@ -416,7 +527,13 @@ export function StaffManager({ data, entitlement = null }: { data: StaffWorkspac
                             {member.canResetPassword && (
                               <button type="button" disabled={busy} onClick={() => openPending({ kind: "password", member })} className={buttonClassName("secondary", "min-h-8 px-2.5 text-[10px]")}><KeyRound size={12} /> New password</button>
                             )}
-                            {!member.canPause && member.blockedReason && (
+                            {member.canChangeRoles && (
+                              <button type="button" disabled={busy} onClick={() => openPending({ kind: "roles", member })} className={buttonClassName("secondary", "min-h-8 px-2.5 text-[10px]")}><ShieldCheck size={12} /> Change roles</button>
+                            )}
+                            {member.canRemove && (
+                              <button type="button" disabled={busy} onClick={() => openPending({ kind: "remove", member })} className={buttonClassName("secondary", "min-h-8 px-2.5 text-[10px]")}><UserRoundX size={12} /> Remove</button>
+                            )}
+                            {(!member.canPause || !member.canRemove || !member.canChangeRoles) && member.blockedReason && (
                               <p className="flex items-start gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[10px] leading-4 text-slate-500">
                                 <ShieldCheck size={12} className="mt-0.5 shrink-0" /> {member.blockedReason}
                               </p>
@@ -499,5 +616,9 @@ function describePending(pending: Pending) {
       return "Correct the details the directory and the report cards show.";
     case "password":
       return "Issue a new initial password. They must change it at first sign-in.";
+    case "roles":
+      return "What this person may open and change in this school. Their access as a parent or guardian is not changed here.";
+    case "remove":
+      return "Take this person out of the school altogether. For somebody who worked here, pause the account instead.";
   }
 }

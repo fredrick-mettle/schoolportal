@@ -19,6 +19,7 @@ import {
   planChangesOf,
   planCodeOf,
   planFieldsOf,
+  planFitOf,
   registrationOpenOf,
   seatCapacityMessageOf,
   settingValueOf,
@@ -320,5 +321,85 @@ describe("seatCapacityMessageOf", () => {
     // One seat reads as one seat, not as "1 staff seats".
     expect(seatCapacityMessageOf({ planName: "Starter", staffSeatLimit: 1, staffSeatCount: 1 }, 1)).toMatch(/allows 1 staff seat and/);
     expect(seatCapacityMessageOf({ planName: "Starter", staffSeatLimit: 1, staffSeatCount: 1 }, 3)).toMatch(/no room for 3 more members of staff/);
+  });
+});
+
+/**
+ * Whether a school fits the plan it is on, or is being given.
+ *
+ * One function answers this in four places — the hand-move that creates the mismatch, the
+ * platform's directory, the platform's ledger before the click, and the school's own screen
+ * afterwards — so the wording is pinned here once rather than tested four times over and
+ * left free to drift between them.
+ */
+describe("planFitOf", () => {
+  const school = { schoolName: "Akosoa Model Basic School", planName: "Standard" };
+
+  it("says nothing at all when the school fits", () => {
+    // `null` rather than an empty string: three of the four places this is read decide
+    // whether to render a warning at all, and a blank string is a warning with no words in it.
+    expect(planFitOf({ ...school, pupilCount: 24, pupilLimit: 600, seatCount: 4, seatLimit: 10 })).toEqual({
+      pupilCount: 24,
+      pupilLimit: 600,
+      seatCount: 4,
+      seatLimit: 10,
+      pupilsOver: 0,
+      seatsOver: 0,
+      fits: true,
+      sentence: null,
+    });
+  });
+
+  it("counts a school exactly at its limit as fitting, because it is", () => {
+    expect(planFitOf({ ...school, pupilCount: 600, pupilLimit: 600, seatCount: 10, seatLimit: 10 }).fits).toBe(true);
+  });
+
+  it("names the school, the plan, both numbers, and who can put it right", () => {
+    const fit = planFitOf({ ...school, pupilCount: 27, pupilLimit: 20, seatCount: 4, seatLimit: 10 });
+    expect(fit.pupilsOver).toBe(7);
+    expect(fit.seatsOver).toBe(0);
+    expect(fit.fits).toBe(false);
+    expect(fit.sentence).toBe(
+      "Akosoa Model Basic School does not fit Standard: 27 active pupils where the plan allows 20. " +
+        "Nothing is locked out by this, so raise the plan's limits or move the school to a plan that fits.",
+    );
+  });
+
+  it("names both counts when the school is over on both", () => {
+    const fit = planFitOf({ ...school, pupilCount: 601, pupilLimit: 600, seatCount: 12, seatLimit: 10 });
+    expect(fit.pupilsOver).toBe(1);
+    expect(fit.seatsOver).toBe(2);
+    expect(fit.sentence).toMatch(/601 active pupils where the plan allows 600, and 12 active staff where the plan allows 10/);
+  });
+
+  it("says the seats are over when only the seats are", () => {
+    const fit = planFitOf({ ...school, pupilCount: 3, pupilLimit: 600, seatCount: 11, seatLimit: 10 });
+    expect(fit.pupilsOver).toBe(0);
+    expect(fit.sentence).toMatch(/11 active staff where the plan allows 10/);
+    expect(fit.sentence).not.toMatch(/pupils where the plan allows/);
+  });
+
+  it("never reports a negative overflow, however far under the school is", () => {
+    // The overflow is what a screen shows next to "0 more"; a negative one would read as a
+    // count of pupils the school is short of rather than of places it has left.
+    const fit = planFitOf({ ...school, pupilCount: 0, pupilLimit: 600, seatCount: 0, seatLimit: 10 });
+    expect(fit.pupilsOver).toBe(0);
+    expect(fit.seatsOver).toBe(0);
+    expect(fit.fits).toBe(true);
+  });
+
+  it("never says a school is locked out, because it is not", () => {
+    // The standing rule this deployment runs on: nothing is charged, and a subscription is the
+    // platform's business, so being over one is the platform's omission to put right rather
+    // than a reason to stop a headteacher recording a payment they took.
+    const fit = planFitOf({ ...school, pupilCount: 900, pupilLimit: 20, seatCount: 40, seatLimit: 10 });
+    expect(fit.sentence).toMatch(/Nothing is locked out/);
+    expect(fit.sentence).not.toMatch(/suspend|locked out of|cannot sign in/i);
+  });
+
+  it("writes large pupil numbers the way the rest of the product writes them", () => {
+    expect(planFitOf({ ...school, pupilCount: 12500, pupilLimit: 12000, seatCount: 1, seatLimit: 10 }).sentence).toMatch(
+      /12,500 active pupils where the plan allows 12,000/,
+    );
   });
 });

@@ -156,6 +156,21 @@ function turnedAway(response, target) {
  * "Paused<!-- --> on <!-- -->1 December 2026" is what the screen really sends. Every
  * assertion about a rendered sentence reads a copy without them.
  */
+/**
+ * A sentence as a reader would see it: tags gone, whitespace collapsed, and the entities
+ * React's server renderer puts in place of the punctuation decoded again. A check that
+ * matched `platform's` against `platform&#x27;s` would fail on the encoding and not on the
+ * wording, which is the only thing here worth failing on.
+ */
+function words(html) {
+  return plainText(html)
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&#x27;|&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ");
+}
+
 function plainText(html) {
   return html.replaceAll("<!-- -->", "");
 }
@@ -1173,6 +1188,199 @@ async function main() {
       `old ${oldPassword.status}, new ${newPassword.status}`,
     );
 
+    // ── What somebody is, and taking them out of the school ──────────────────
+    //
+    // Both were gaps that ended in database surgery: no API changed a role, and nothing
+    // deleted a membership, so an account made by mistake stayed in the directory forever
+    // with a pause on it and a seat taken.
+    const promoted = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-roles",
+      membershipId: grace.membershipId,
+      roles: ["HEADTEACHER", "TEACHER"],
+    });
+    check(
+      "a teacher can be promoted to headteacher without anybody editing the database",
+      promoted.status === 200 &&
+        String(promoted.body.message ?? "") === `${graceName} now holds Headteacher and Teacher. Added: Headteacher.`,
+      String(promoted.body.message ?? promoted.text).slice(0, 170),
+    );
+    const promotedDirectory = JSON.parse((await get(head.cookies, "/api/school/staff")).text);
+    const promotedGrace = (promotedDirectory.staff ?? []).find((member) => member.fullName === graceName) ?? {};
+    check(
+      "the directory then reads the new roles back",
+      JSON.stringify(promotedGrace.roles) === JSON.stringify(["HEADTEACHER", "TEACHER"]) &&
+        promotedGrace.canChangeRoles === true &&
+        promotedGrace.canRemove === true,
+      JSON.stringify({ roles: promotedGrace.roles, canRemove: promotedGrace.canRemove }),
+    );
+    const rolesPage = await get(head.cookies, "/dashboard/staff");
+    check(
+      "the screen offers both changes instead of sending leadership to the platform team",
+      rolesPage.text.includes("Change roles") && rolesPage.text.includes(">Remove<"),
+      `${rolesPage.text.length} bytes`,
+    );
+
+    const sameRoles = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-roles",
+      membershipId: grace.membershipId,
+      roles: ["TEACHER", "HEADTEACHER"],
+    });
+    check(
+      "a set of roles that would change nothing is refused rather than saved again",
+      sameRoles.status === 409 && /already holds Headteacher and Teacher\. Nothing was changed\./.test(sameRoles.text),
+      sameRoles.text.slice(0, 150),
+    );
+    const guardianRole = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-roles",
+      membershipId: grace.membershipId,
+      roles: ["PARENT"],
+    });
+    check(
+      "a role a school does not employ is refused by naming the ones it does",
+      guardianRole.status === 400 &&
+        guardianRole.body.error ===
+          "Choose from the roles a school employs: School administrator, Headteacher, Bursar / accountant and Teacher.",
+      String(guardianRole.body.error ?? guardianRole.text).slice(0, 150),
+    );
+    const noRoles = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-roles",
+      membershipId: grace.membershipId,
+      roles: [],
+    });
+    check(
+      "an account with no roles at all is refused, because it could sign in and see nothing",
+      noRoles.status === 400 && /Choose at least one role/.test(noRoles.text),
+      noRoles.text.slice(0, 130),
+    );
+    const selfRoles = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-roles",
+      membershipId: selfRow.membershipId,
+      roles: ["BURSAR"],
+    });
+    check(
+      "you cannot change your own roles from the directory either",
+      selfRoles.status === 400 && /your own account/i.test(selfRoles.text),
+      selfRoles.text.slice(0, 140),
+    );
+    if (teacher.session.user?.id) {
+      const teacherRoles = await send(teacher.cookies, "POST", "/api/school/staff", {
+        action: "set-staff-roles",
+        membershipId: grace.membershipId,
+        roles: ["BURSAR"],
+      });
+      const teacherRemoval = await send(teacher.cookies, "POST", "/api/school/staff", {
+        action: "remove-staff",
+        membershipId: grace.membershipId,
+        reason: "Not this teacher's call to make.",
+      });
+      check(
+        "a teacher is refused both new changes",
+        teacherRoles.status === 403 && teacherRemoval.status === 403,
+        `roles ${teacherRoles.status}, removal ${teacherRemoval.status}`,
+      );
+    }
+
+    const demoted = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "set-staff-roles",
+      membershipId: grace.membershipId,
+      roles: ["TEACHER"],
+    });
+    check(
+      "a role can be taken away again, and the reply says what is gone",
+      demoted.status === 200 && /No longer: Headteacher\./.test(String(demoted.body.message ?? "")),
+      String(demoted.body.message ?? demoted.text).slice(0, 170),
+    );
+
+    const shortReason = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "remove-staff",
+      membershipId: grace.membershipId,
+      reason: "No",
+    });
+    check(
+      "a removal reason is held to a higher sentence than a pause reason",
+      shortReason.status === 400 &&
+        shortReason.body.error ===
+          "Say why this account is being removed, in at least 3 characters. There will be no membership row left to hold it, so the reason is the record.",
+      String(shortReason.body.error ?? shortReason.text).slice(0, 170),
+    );
+    // Not asked of Grace: the block above took her course away and handed it to somebody
+    // else, which is precisely what the refusal tells a school to do first. So it is asked of
+    // a teacher who still holds courses, and the number in the sentence is read from the
+    // directory rather than written into the check.
+    const holder = (JSON.parse((await get(head.cookies, "/api/school/staff")).text).staff ?? [])
+      .filter((member) => !member.isSelf && !member.isGuardianToo && member.courses.length > 0)
+      .sort((left, right) => right.courses.length - left.courses.length)[0] ?? {};
+    const holdingCourse = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "remove-staff",
+      membershipId: holder.membershipId,
+      reason: "Left the school at the end of the term.",
+    });
+    check(
+      "removing a teacher who still holds a course is refused, and counts the courses",
+      holdingCourse.status === 409 &&
+        String(holdingCourse.body.error ?? "").startsWith(
+          `${holder.fullName} cannot be removed from this school: ${holder.courses.length} ${
+            holder.courses.length === 1 ? "course" : "courses"
+          } they hold`,
+        ) &&
+        /Move each course to another teacher or remove it first/.test(String(holdingCourse.body.error ?? "")) &&
+        /What they wrote here is kept and still names them/.test(String(holdingCourse.body.error ?? "")) &&
+        /Pause the account instead/.test(String(holdingCourse.body.error ?? "")),
+      String(holdingCourse.body.error ?? holdingCourse.text).slice(0, 220),
+    );
+
+    // An account that never did anything is the honest case for removal, so this run makes
+    // one: hired, and then taken out again without a course or a record ever naming them.
+    const spareName = "Mr Samuel Quarshie";
+    const spareEmail = `samuel.${stamp}@${SLUG}.test`;
+    const spare = await send(head.cookies, "POST", "/api/school/setup", {
+      action: "create-teacher",
+      fullName: spareName,
+      email: spareEmail,
+      // The same shape as the account above: a Ghana number is nine digits after the 0, and
+      // a run that invented one would be refused for the phone and prove nothing about removal.
+      phone: `0247${stamp}`,
+      // Its own number: a staff number is unique per school, and an empty one is a value too,
+      // so two accounts hired with nothing there would collide on the second.
+      staffNumber: `SMK-${stamp}B`,
+      jobTitle: "Teacher",
+      initialPassword: "Smoke-Spare-2026",
+    });
+    check("a second account can be hired for the run to take out again", spare.status === 200, String(spare.body.message ?? spare.text).slice(0, 130));
+    const beforeRemoval = JSON.parse((await get(head.cookies, "/api/school/staff")).text);
+    const spareRow = (beforeRemoval.staff ?? []).find((member) => member.fullName === spareName) ?? {};
+    const seatsBefore = beforeRemoval.counts?.canSignIn ?? 0;
+
+    // Named for what it is rather than `removed`, which this block already uses for taking a
+    // course away from a teacher: two different removals, and a reader should not have to
+    // scroll back to find out which one a check is about.
+    const removedSpare = await send(head.cookies, "POST", "/api/school/staff", {
+      action: "remove-staff",
+      membershipId: spareRow.membershipId,
+      reason: "Created in error: this person never worked here.",
+    });
+    check(
+      "an account that never did anything can be removed, and the person is kept",
+      removedSpare.status === 200 &&
+        String(removedSpare.body.message ?? "") ===
+          `${spareName} was removed from this school and can no longer sign in to it. They held Teacher. ` +
+          "Their account is kept — the audit log still names them, and they may be a member of another school.",
+      String(removedSpare.body.message ?? removedSpare.text).slice(0, 210),
+    );
+    const afterRemoval = JSON.parse((await get(head.cookies, "/api/school/staff")).text);
+    check(
+      "the directory no longer lists them, and the seat they held is free again",
+      !(afterRemoval.staff ?? []).some((member) => member.fullName === spareName) &&
+        (afterRemoval.counts?.canSignIn ?? 0) === seatsBefore - 1,
+      `${seatsBefore} able to sign in before, ${afterRemoval.counts?.canSignIn} after`,
+    );
+    const goneIn = await signIn(spareEmail, "Smoke-Spare-2026");
+    check(
+      "the removed account really cannot sign in to this school any more",
+      !goneIn.session?.user?.id || turnedAway(await get(goneIn.cookies, "/dashboard"), "/login"),
+      `sign-in answered ${goneIn.status}`,
+    );
+
     const crossOriginStaff = await fetch(`${BASE}/api/school/staff`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: head.cookies.header(), origin: "https://evil.example" },
@@ -1190,12 +1398,23 @@ async function main() {
         "Course reassigned to another teacher",
         "Teacher assignment removed",
         "Staff password reset by leadership",
+        "Staff roles changed",
+        "Staff member removed from the school",
       ].every((label) => staffLog.text.includes(label)),
       `${rowsIn(staffLog.text)} rows`,
     );
     check(
       "the log records the reset without recording the password",
       staffLog.text.includes(graceName) && !staffLog.text.includes(resetPassword) && !staffLog.text.includes(gracePassword) && !/\$2[aby]\$/.test(staffLog.text),
+    );
+    check(
+      "the log holds the reason for a removal, which is the only record left of it",
+      staffLog.text.includes("Reason: Created in error: this person never worked here.") &&
+        staffLog.text.includes("Staff member: Mr Samuel Quarshie") &&
+        // The details are rendered as "label: value" pairs, so what a role change says here is
+        // "No longer holds", not the "No longer:" of the reply that carried the change.
+        staffLog.text.includes("Staff roles changed") &&
+        staffLog.text.includes("No longer holds: Headteacher"),
     );
     check(
       "the activity screen shows what the download shows",
@@ -1251,8 +1470,21 @@ async function main() {
   check("the calendar defaults to a window that covers the term", /Michaelmas|2026/.test(String(calendarData.activeTerm?.name ?? "")) && Boolean(calendarData.range?.from) && Boolean(calendarData.range?.to), String(calendarData.activeTerm?.name ?? "no active term"));
   check("leadership may change the calendar a teacher may only read", calendarData.canManage === true);
   // The demo workspace arrives with a year's calendar on it, so the screen is the thing a
-  // visitor sees rather than an empty state they have to fill in before judging it.
-  const seededEvents = calendarData.events ?? [];
+  // visitor sees rather than an empty state they have to fill in before judging it. The
+  // default window starts a month behind today, which on a day late in the term has already
+  // let the year's own dates fall out of it — the PTA meeting in November, say. So what the
+  // seed wrote is read over the window the terms themselves define, which is the year the
+  // workspace was built for and does not move with the day the check runs on.
+  const termRows = calendarData.terms ?? [];
+  const yearFrom = termRows.map((term) => String(term.startsOn ?? "")).filter(Boolean).sort()[0] ?? today;
+  const yearTo = termRows.map((term) => String(term.endsOn ?? "")).filter(Boolean).sort().at(-1) ?? today;
+  const yearData = JSON.parse((await get(head.cookies, `/api/school/calendar?from=${yearFrom}&to=${yearTo}`)).text);
+  const seededEvents = yearData.events ?? [];
+  check(
+    "the year the terms define is a window the calendar answers for, whole",
+    yearData.range?.from === yearFrom && yearData.range?.to === yearTo && seededEvents.length >= (calendarData.events ?? []).length,
+    `${yearFrom} to ${yearTo}: ${seededEvents.length} event(s)`,
+  );
   check(
     "the demo workspace arrives with a year of dates already on the calendar",
     seededEvents.length >= 10 &&
@@ -1352,7 +1584,6 @@ async function main() {
       day.setUTCDate(day.getUTCDate() + offset);
       return day.toISOString().slice(0, 10);
     };
-    const dayAfter = (offset) => dayFrom(today, offset);
     // A date the way the screen and the log both write it: "Tue, 15 Dec 2026".
     const logDateOf = (key) =>
       new Date(`${key}T00:00:00.000Z`).toLocaleDateString("en-GB", {
@@ -1366,6 +1597,17 @@ async function main() {
     // workspace that already has a year of dates on it.
     const baseline = JSON.parse((await get(head.cookies, "/api/school/calendar")).text);
     const baselineCount = (baseline.counts ?? {}).inWindow ?? 0;
+    // Every date this block writes is anchored to the running term's own bounds rather than
+    // to an offset from today. The demo workspace's terms are fixed dates in the seed, so
+    // "five days from now" is inside the running term on some days of the year and out in the
+    // vacation on others — and a holiday in the vacation belongs to no term, so it closes
+    // nothing and the checks below would be measuring the day they happened to run on.
+    const runningTerm = (baseline.terms ?? []).find((term) => term.isActive) ?? {};
+    const termStartsOn = String(runningTerm.startsOn ?? today);
+    const termEndsOn = String(runningTerm.endsOn ?? today);
+    const termDay = (offsetFromEnd) => dayFrom(termEndsOn, offsetFromEnd);
+    const holidayDay = termDay(-3);
+    const meetingDay = termDay(-2);
     const holidayTitle = `Smoke holiday ${stamp}`;
     const breakTitle = `Smoke break ${stamp}`;
     const meetingTitle = `Smoke meeting ${stamp}`;
@@ -1376,7 +1618,7 @@ async function main() {
       title: holidayTitle,
       category: "HOLIDAY",
       allDay: true,
-      startDate: dayAfter(5),
+      startDate: holidayDay,
       description: "Added by the smoke check and removed again at the end of it.",
     });
     check("a public holiday can be added through the API", holiday.status === 201 && Boolean(holiday.body.eventId), JSON.stringify(holiday.body).slice(0, 160));
@@ -1386,7 +1628,7 @@ async function main() {
     const holidayRow = (listed.events ?? []).find((row) => row.title === holidayTitle) ?? {};
     check(
       "the holiday comes back as a whole day with no invented clock time",
-      holidayRow.allDay === true && holidayRow.startTime === null && holidayRow.endTime === null && holidayRow.startDate === dayAfter(5) && holidayRow.endDate === null && holidayRow.dayCount === 1,
+      holidayRow.allDay === true && holidayRow.startTime === null && holidayRow.endTime === null && holidayRow.startDate === holidayDay && holidayRow.endDate === null && holidayRow.dayCount === 1,
       JSON.stringify(holidayRow).slice(0, 160),
     );
     check(
@@ -1394,10 +1636,11 @@ async function main() {
       holidayRow.termName === listed.activeTerm?.name && Boolean(holidayRow.academicYearName) && holidayRow.audienceLabel === "Whole school",
       String(holidayRow.termName ?? "no term"),
     );
-    const runningTerm = (listed.terms ?? []).find((term) => term.isActive) ?? {};
     check(
       "the day is counted as one the school is closed",
-      (runningTerm.closureDays ?? []).includes(dayAfter(5)) && listed.counts.closureDaysInActiveTerm >= 1 && listed.counts.holidaysAhead >= 1,
+      ((listed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(holidayDay) &&
+        listed.counts.closureDaysInActiveTerm >= 1 &&
+        listed.counts.holidaysAhead >= 1,
       `${listed.counts.closureDaysInActiveTerm} day(s) closed`,
     );
 
@@ -1410,8 +1653,8 @@ async function main() {
     // Anchored to the running term's own last day rather than to an offset from today: a run
     // only proves that the part inside the term is counted when it straddles that last day,
     // and the term ends whenever the school says it does.
-    const breakStart = dayFrom(String(runningTerm.endsOn ?? today), -1);
-    const breakEnd = dayFrom(String(runningTerm.endsOn ?? today), 2);
+    const breakStart = termDay(-1);
+    const breakEnd = dayFrom(termEndsOn, 2);
     const breakRun = await send(head.cookies, "POST", "/api/school/calendar", {
       action: "create-event",
       title: breakTitle,
@@ -1433,7 +1676,7 @@ async function main() {
       "only the part of a run that falls inside the term is counted as a day closed",
       ((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(breakStart) &&
         !((breakListed.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(breakEnd),
-      `${breakListed.counts.closureDaysInActiveTerm} day(s) closed, term ends ${runningTerm.endsOn}`,
+      `${breakListed.counts.closureDaysInActiveTerm} day(s) closed, term ends ${termEndsOn}`,
     );
 
     const meeting = await send(head.cookies, "POST", "/api/school/calendar", {
@@ -1441,7 +1684,7 @@ async function main() {
       title: meetingTitle,
       category: "MEETING",
       allDay: false,
-      startDate: dayAfter(6),
+      startDate: meetingDay,
       startTime: "15:00",
       endTime: "17:00",
       classId: FIXTURES.classId,
@@ -1478,11 +1721,11 @@ async function main() {
       "and to one kind of day, which is the question a notice board asks",
       (onlyHolidays.events ?? []).every((row) => row.category === "HOLIDAY") && (onlyHolidays.events ?? []).some((row) => row.title === breakTitle) && !(onlyHolidays.events ?? []).some((row) => row.title === meetingTitle),
     );
-    const narrowWindow = JSON.parse((await get(head.cookies, `/api/school/calendar?from=${dayAfter(6)}&to=${dayAfter(8)}`)).text);
+    const narrowWindow = JSON.parse((await get(head.cookies, `/api/school/calendar?from=${meetingDay}&to=${termDay(0)}`)).text);
     check(
       "a window asked for is the window answered, and an event that overlaps it is in it",
-      narrowWindow.range?.from === dayAfter(6) &&
-        narrowWindow.range?.to === dayAfter(8) &&
+      narrowWindow.range?.from === meetingDay &&
+        narrowWindow.range?.to === termDay(0) &&
         (narrowWindow.events ?? []).some((row) => row.title === meetingTitle) &&
         !(narrowWindow.events ?? []).some((row) => row.title === holidayTitle),
       `${(narrowWindow.events ?? []).length} event(s)`,
@@ -1493,7 +1736,7 @@ async function main() {
       title: holidayTitle.toLowerCase(),
       category: "OTHER",
       allDay: true,
-      startDate: dayAfter(5),
+      startDate: holidayDay,
     });
     check(
       "the same event twice on the same day is refused and the one already there is named",
@@ -1505,8 +1748,8 @@ async function main() {
       title: `Smoke nonsense ${stamp}`,
       category: "HOLIDAY",
       allDay: true,
-      startDate: dayAfter(2),
-      endDate: dayAfter(1),
+      startDate: dayFrom(termStartsOn, 1),
+      endDate: termStartsOn,
     });
     check("an event that ends before it starts is refused in words", nonsense.status === 400 && /cannot be before the first/.test(nonsense.text), `status ${nonsense.status}`);
     const noClock = await send(head.cookies, "POST", "/api/school/calendar", {
@@ -1514,7 +1757,7 @@ async function main() {
       title: `Smoke assembly ${stamp}`,
       category: "MEETING",
       allDay: false,
-      startDate: dayAfter(3),
+      startDate: dayFrom(termStartsOn, 2),
     });
     check("a timed event with no clock time is refused", noClock.status === 400 && /24-hour/.test(noClock.text), `status ${noClock.status}`);
 
@@ -1524,8 +1767,8 @@ async function main() {
       title: `${holidayTitle} (moved)`,
       category: "HOLIDAY",
       allDay: true,
-      startDate: dayAfter(5),
-      endDate: dayAfter(6),
+      startDate: holidayDay,
+      endDate: meetingDay,
       description: "Two days this year.",
     });
     check(
@@ -1537,9 +1780,9 @@ async function main() {
     const movedRow = (afterMove.events ?? []).find((row) => row.title === `${holidayTitle} (moved)`) ?? {};
     check(
       "the change is what is now listed, and the days closed follow it",
-      movedRow.endDate === dayAfter(6) &&
+      movedRow.endDate === meetingDay &&
         movedRow.dayCount === 2 &&
-        ((afterMove.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(dayAfter(6)) &&
+        ((afterMove.terms ?? []).find((term) => term.isActive)?.closureDays ?? []).includes(meetingDay) &&
         // Counted from the state just before the move, which already held the break run.
         afterMove.counts.closureDaysInActiveTerm === breakListed.counts.closureDaysInActiveTerm + 1,
       `${afterMove.counts.closureDaysInActiveTerm} day(s) closed`,
@@ -1551,8 +1794,8 @@ async function main() {
       title: `${holidayTitle} (moved)`,
       category: "HOLIDAY",
       allDay: true,
-      startDate: dayAfter(5),
-      endDate: dayAfter(6),
+      startDate: holidayDay,
+      endDate: meetingDay,
       description: "Two days this year.",
     });
     check(
@@ -1582,7 +1825,7 @@ async function main() {
       "the file says it sends nothing to anybody",
       calendarCsv.text.includes("SchoolDesk does not send SMS, WhatsApp, or email"),
     );
-    const narrowCsv = await get(head.cookies, `/api/school/calendar/export?category=MEETING&from=${dayAfter(6)}&to=${dayAfter(6)}`);
+    const narrowCsv = await get(head.cookies, `/api/school/calendar/export?category=MEETING&from=${meetingDay}&to=${meetingDay}`);
     check(
       "the download honours the filter, so the office gets the file it asked for",
       narrowCsv.status === 200 && narrowCsv.text.includes(meetingTitle) && !narrowCsv.text.includes(breakTitle),
@@ -1618,7 +1861,7 @@ async function main() {
       "the removal is recorded with the dates it carried, so a date that disappeared still has a trace",
       // The log renders a date the way the screen does — "Tue, 15 Dec 2026" — not as a key.
       calendarLog.text.includes(`${holidayTitle} (moved)`) &&
-        calendarLog.text.includes(`Previous dates: ${logDateOf(dayAfter(5))}`) &&
+        calendarLog.text.includes(`Previous dates: ${logDateOf(holidayDay)}`) &&
         calendarLog.text.includes(meetingTitle) &&
         calendarLog.text.includes("15:00"),
     );
@@ -1742,6 +1985,93 @@ async function main() {
           !/>Soon</.test(ledgerScreen.text),
       );
 
+      // ── The platform's directory of schools ────────────────────────────────
+      // It used to say how many people belonged to a school and whether it could sign in.
+      // That is half of what an operator is asked about: the other half is which plan the
+      // school is on and whether the two still agree.
+      const schoolsScreen = await get(operator.cookies, "/platform/schools");
+      const schoolsFlat = words(schoolsScreen.text);
+      check(
+        "the platform's directory says what each school is on and how far into it it has grown",
+        schoolsScreen.status === 200 &&
+          schoolsFlat.includes("Staff seats") &&
+          schoolsFlat.includes("Plan") &&
+          /\d+ of 600/.test(schoolsFlat) &&
+          /\d+ of 10/.test(schoolsFlat) &&
+          schoolsFlat.includes("Standard"),
+        `${schoolsScreen.text.length} bytes`,
+      );
+      check(
+        "the directory links to the ledger for a move, and offers the staff change, rather than duplicating either",
+        schoolsScreen.text.includes(`/platform/subscriptions?school=${FIXTURES.schoolId}`) &&
+          schoolsScreen.text.includes("Move plan") &&
+          schoolsScreen.text.includes("Staff roles"),
+      );
+      check("a school's head is refused the platform's directory", turnedAway(await get(head.cookies, "/platform/schools"), "/login"));
+
+      // ── What the platform may change about a school's staff ────────────────
+      // Every refusal a school gets about its staff ends by naming the platform team, so the
+      // platform team has to be able to do the thing it is named for.
+      const platformStaffReply = await get(operator.cookies, `/api/platform/schools/${FIXTURES.schoolId}/staff`);
+      const platformStaff = JSON.parse(platformStaffReply.text);
+      const lastLeader = (platformStaff.staff ?? []).find((row) => row.isLastActiveLeader) ?? {};
+      check(
+        "the platform can read a school's staff, with the roles and who may still sign in",
+        platformStaffReply.status === 200 &&
+          (platformStaff.staff ?? []).length >= 3 &&
+          (platformStaff.assignableRoles ?? []).length === 4 &&
+          platformStaff.counts?.activeLeaders === 1 &&
+          lastLeader.fullName === selfRow.fullName,
+        JSON.stringify(platformStaff.counts ?? null),
+      );
+      check(
+        "a school's head is refused the platform's staff API",
+        (await get(head.cookies, `/api/platform/schools/${FIXTURES.schoolId}/staff`)).status === 403,
+      );
+
+      if (READ_ONLY) {
+        // Everything below changes who leads the demo school, and downloading either log
+        // writes the row that records the download. A read-only run is what a hosted preview
+        // gets, so it has to leave the workspace exactly as it found it.
+        skip("the platform's change to a school's staff roles", "--read-only was passed");
+      } else {
+        const stranded = await send(operator.cookies, "PATCH", `/api/platform/schools/${FIXTURES.schoolId}/staff`, {
+          membershipId: lastLeader.membershipId,
+          roles: ["TEACHER"],
+        });
+        check(
+          "the platform may make the change a school is refused for itself, and says what it has done",
+          stranded.status === 200 &&
+            /now has no leadership account that can sign in/.test(String(stranded.body.message ?? "")) &&
+            /Promote somebody else, or suspend the school/.test(String(stranded.body.message ?? "")),
+          String(stranded.body.message ?? stranded.text).slice(0, 210),
+        );
+        const headRestored = await send(operator.cookies, "PATCH", `/api/platform/schools/${FIXTURES.schoolId}/staff`, {
+          membershipId: lastLeader.membershipId,
+          roles: ["SCHOOL_ADMIN", "HEADTEACHER"],
+        });
+        check(
+          "and can put it back, which is the whole reason it is allowed to take it away",
+          headRestored.status === 200 && !/no leadership account/.test(String(headRestored.body.message ?? "")),
+          String(headRestored.body.message ?? headRestored.text).slice(0, 170),
+        );
+        const platformStaffLog = await get(head.cookies, "/api/school/activity/export");
+        check(
+          "the school's own log records the platform's change as the platform's",
+          platformStaffLog.status === 200 &&
+            platformStaffLog.text.includes("Staff roles changed") &&
+            platformStaffLog.text.includes("Changed by the platform operator: Yes") &&
+            platformStaffLog.text.includes("Source screen: platform_schools"),
+          `${rowsIn(platformStaffLog.text)} rows`,
+        );
+        const platformLog = await get(operator.cookies, "/api/platform/activity/export");
+        check(
+          "and the platform's log names the operator who made it",
+          platformLog.status === 200 && platformLog.text.includes("School staff roles changed by the platform"),
+          `${rowsIn(platformLog.text)} rows`,
+        );
+      }
+
       const settingsScreen = await get(operator.cookies, "/platform/settings");
       check(
         "the settings screen renders for an operator alone",
@@ -1853,6 +2183,39 @@ async function main() {
           "a school can be moved to another plan, and the reply names both",
           moved.status === 200 && /\bwas updated: plan Standard → Smoke Starter\b/.test(String(moved.body.message ?? "")),
           String(moved.body.message ?? moved.body.error).slice(0, 150),
+        );
+        // Smoke Starter allows 2 pupils and 2 staff, and this school has far more of both. The
+        // move is still made — a plan too small is the platform's to put right, and refusing it
+        // would mean a school could never be moved down — but the reply has to say what the
+        // school is now over, naming both numbers, or the consequence arrives later as a
+        // headteacher's refusal that blames the headteacher.
+        check(
+          "moving a school onto a plan too small for it says exactly what it is over",
+          moved.status === 200 &&
+            moved.body.fit?.fits === false &&
+            moved.body.fit?.pupilsOver > 0 &&
+            moved.body.fit?.seatsOver > 0 &&
+            /does not fit Smoke Starter: \d+ active pupils where the plan allows 2, and \d+ active staff where the plan allows 2/.test(
+              String(moved.body.message ?? ""),
+            ) &&
+            /Nothing is locked out by this/.test(String(moved.body.message ?? "")),
+          JSON.stringify(moved.body.fit ?? null),
+        );
+        const overView = await get(head.cookies, "/dashboard");
+        check(
+          "the school then reads that it is over, and who can put it right",
+          words(overView.text).includes("Smoke Starter is smaller than this school right now") &&
+            /Ask the platform team to move this school to a plan that fits/.test(words(overView.text)) &&
+            /Nothing here is locked/.test(words(overView.text)),
+        );
+        const overStaff = await get(head.cookies, "/dashboard/staff");
+        check(
+          "the staff screen says the school is over its seats rather than merely full",
+          words(overStaff.text).includes("This school is") &&
+            /This school is \d+ over what its plan allows, which is the platform's to put right: ask them to move it to a larger plan\./.test(
+              words(overStaff.text),
+            ) &&
+            /no account can be brought back until a seat is free/.test(words(overStaff.text)),
         );
 
         const fullPlan = await send(head.cookies, "POST", "/api/school/students", {
@@ -1974,6 +2337,15 @@ async function main() {
             /plan Smoke Starter → Smoke Starter Plus/.test(String(ontoPlus.body.message ?? "")) &&
             (demoRow(ontoPlus.body.workspace ?? {}).subscription ?? {}).recordedTotalLabel === "GH₵5,250.00",
           String(ontoPlus.body.message ?? ontoPlus.body.error).slice(0, 150),
+        );
+        // A plan that fits says nothing about a mismatch: a warning on every move is a warning
+        // nobody reads, and the school's own screen stops saying it is over.
+        check(
+          "moving a school onto a plan that fits it stops saying anything about a mismatch",
+          ontoPlus.body.fit?.fits === true &&
+            !/does not fit/.test(String(ontoPlus.body.message ?? "")) &&
+            !plainText((await get(head.cookies, "/dashboard")).text).includes("is smaller than this school right now"),
+          JSON.stringify(ontoPlus.body.fit ?? null),
         );
 
         const retired = await plan({ action: "set-plan-availability", planId: starter.body.planId, isActive: false });
