@@ -72,6 +72,11 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   STAFF_MEMBERSHIP_PAUSED: { label: "Staff account paused", group: "setup" },
   STAFF_MEMBERSHIP_REACTIVATED: { label: "Staff account reactivated", group: "setup" },
   STAFF_PROFILE_UPDATED: { label: "Staff details updated", group: "setup" },
+  STAFF_ROLES_CHANGED: { label: "Staff roles changed", group: "setup" },
+  // A removal is the one staff change that leaves no membership row behind to be read later,
+  // so its audit row is the only record that the person was ever here. Grouped with the
+  // pauses and reactivations it sits beside on the screen.
+  STAFF_MEMBERSHIP_REMOVED: { label: "Staff member removed from the school", group: "setup" },
   TEACHER_ASSIGNMENT_REMOVED: { label: "Teacher assignment removed", group: "setup" },
   TEACHER_ASSIGNMENT_REASSIGNED: { label: "Course reassigned to another teacher", group: "setup" },
   STAFF_PASSWORD_RESET: { label: "Staff password reset by leadership", group: "setup" },
@@ -182,6 +187,8 @@ const ENTITY_TYPE_LABELS: Record<string, string> = {
   SchoolClass: "Class",
   Subject: "Subject",
   TeacherProfile: "Teacher",
+  SchoolMembership: "Staff membership",
+  SchoolMembershipRole: "Staff role",
   ClassSubjectAssignment: "Teaching assignment",
   Student: "Pupil",
   User: "Account",
@@ -255,6 +262,12 @@ const DETAIL_KEY_LABELS: Record<string, string> = {
   subscribed: "Schools on a plan",
   payments: "Receipts in the file",
   recordedAmount: "Recorded in all",
+  previousRoles: "Roles before",
+  roles: "Roles now",
+  added: "Added",
+  removed: "No longer holds",
+  keptParentAccess: "Parent or guardian access kept",
+  changedByPlatform: "Changed by the platform operator",
 };
 
 const ACRONYMS = new Set(["ID", "SMS", "GHS", "CSV"]);

@@ -2,13 +2,17 @@ import { hash } from "bcryptjs";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getAuthContext } from "@/lib/auth/context";
+import type { SchoolRole } from "@/lib/roles";
 import { isSameOriginRequest } from "@/lib/auth/origin";
 import { isDatabaseError, isUniqueConflict } from "@/lib/db/errors";
 import { withTenantContext } from "@/lib/tenancy/context";
 import { PlanLimitError, assertPlanAllowsStaffSeats } from "@/server/services/subscriptions";
 import {
+  changeStaffRoles,
   courseLabelOf,
   getStaffWorkspace,
+  removeStaffMembership,
+  StaffActionError,
   staffPermissionsFor,
   STAFF_BODY_LIMIT,
   STAFF_MANAGE_ROLES,
@@ -47,6 +51,15 @@ const payloadSchema = z.discriminatedUnion("action", [
     staffNumber: z.string().trim().max(32).optional(),
     jobTitle: z.string().trim().max(80).optional(),
   }),
+  z.object({
+    action: z.literal("set-staff-roles"),
+    membershipId: id,
+    // Taken as words rather than as a `z.enum`, and checked against the roles a school
+    // employs inside the service: a union reports the branch it guessed at, and the sentence
+    // a headteacher gets should name the roles rather than the schema.
+    roles: z.array(z.string().trim(), { message: "Choose the roles this person holds." }),
+  }),
+  z.object({ action: z.literal("remove-staff"), membershipId: id, reason: reason }),
   z.object({ action: z.literal("remove-assignment"), assignmentId: id }),
   z.object({ action: z.literal("reassign-course"), assignmentId: id, teacherProfileId: id }),
   z.object({
@@ -61,14 +74,6 @@ const payloadSchema = z.discriminatedUnion("action", [
 ]);
 
 type StaffPayload = z.infer<typeof payloadSchema>;
-
-class StaffActionError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
-  }
-}
 
 const STAFF_ENTITY = "SchoolMembership";
 
@@ -242,6 +247,26 @@ export async function POST(request: Request) {
                 ? `${target.user.fullName} can no longer sign in to this school. Their records and history are kept.`
                 : `${target.user.fullName} can sign in to this school again.`,
           };
+        }
+
+        case "set-staff-roles": {
+          const changed = await changeStaffRoles(tx, {
+            schoolId: context.schoolId,
+            actorUserId: context.userId,
+            membershipId: payload.membershipId,
+            wantedRoles: payload.roles as SchoolRole[],
+          });
+          return { message: changed.message, roles: changed.roles };
+        }
+
+        case "remove-staff": {
+          const removed = await removeStaffMembership(tx, {
+            schoolId: context.schoolId,
+            actorUserId: context.userId,
+            membershipId: payload.membershipId,
+            reason: payload.reason,
+          });
+          return { message: removed.message };
         }
 
         case "update-staff-profile": {
