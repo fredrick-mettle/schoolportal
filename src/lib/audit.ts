@@ -160,6 +160,11 @@ const AUDIT_ACTIONS: Record<string, AuditActionDefinition> = {
   // Handing a recorded message to a person is a privileged act: the link inside a
   // password reset message is a credential, so every reveal is attributable.
   PLATFORM_NOTIFICATION_LINK_REVEALED: { label: "Recorded message revealed", group: "platform" },
+  // An operator changing what somebody at a school may do. Written to the platform's log as
+  // well as the school's, because it is the one staff change the school is refused for itself:
+  // demoting its last leadership account. A school that finds that done has to be able to read
+  // that the platform did it, and the platform has to be able to read who did.
+  PLATFORM_STAFF_ROLES_CHANGED: { label: "School staff roles changed by the platform", group: "platform" },
 
   // The platform's own ledger. Every one of these changes what a school is entitled to or
   // what the platform says about money, so none of them may happen without a row here —

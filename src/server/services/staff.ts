@@ -573,9 +573,27 @@ async function activeLeadersIn(tx: TransactionClient, schoolId: string) {
  */
 export async function changeStaffRoles(
   tx: TransactionClient,
-  input: { schoolId: string; actorUserId: string; membershipId: string; wantedRoles: SchoolRole[] },
+  input: {
+    schoolId: string;
+    actorUserId: string;
+    membershipId: string;
+    wantedRoles: SchoolRole[];
+    /**
+     * Who is making the change, which decides two things and nothing else.
+     *
+     * A school may not demote its own last leadership account, because a workspace nobody can
+     * administer cannot be recovered from inside itself — every refusal on the school's side
+     * ends by naming the platform operator. The operator is therefore allowed to do exactly
+     * that, because the platform always has a way back in: it can promote somebody else, or
+     * suspend the school. What it may not do is do it quietly, so the reply says out loud that
+     * the school now has nobody who can administer it, and the change is written to the
+     * school's own log as well as the platform's.
+     */
+    actingAs?: "school" | "platform";
+  },
 ): Promise<{ message: string; roles: SchoolRole[] }> {
   const { schoolId, actorUserId, membershipId } = input;
+  const actingAs = input.actingAs ?? "school";
   const target = await membershipForChange(tx, schoolId, membershipId);
   if (!target) throw new StaffActionError(404, "That member of staff does not belong to this school.");
 
@@ -603,9 +621,8 @@ export async function changeStaffRoles(
   const wasLeader = before.some((role) => role === "SCHOOL_ADMIN" || role === "HEADTEACHER");
   const becomesLeader = after.some((role) => role === "SCHOOL_ADMIN" || role === "HEADTEACHER");
   const canSignIn = target.status === "ACTIVE" && target.user.status === "ACTIVE";
-  if (wasLeader && !becomesLeader && canSignIn && (await activeLeadersIn(tx, schoolId)) <= 1) {
-    throw new StaffActionError(409, LAST_LEADER_ROLE_REFUSAL);
-  }
+  const strandsSchool = wasLeader && !becomesLeader && canSignIn && (await activeLeadersIn(tx, schoolId)) <= 1;
+  if (strandsSchool && actingAs === "school") throw new StaffActionError(409, LAST_LEADER_ROLE_REFUSAL);
 
   await tx.schoolMembershipRole.deleteMany({ where: { schoolId, membershipId, role: { notIn: after } } });
   if (change.added.length > 0) {
@@ -622,6 +639,9 @@ export async function changeStaffRoles(
     ...(change.removed.length ? { removed: roleSentenceOf(change.removed) } : {}),
     ...(keepsParent ? { keptParentAccess: true } : {}),
   };
+  // The school's own log carries the change whoever made it. A school that finds its
+  // headteacher demoted has to be able to read that it was the platform operator and not a
+  // colleague, which is what `changedByPlatform` is for.
   await tx.schoolAuditLog.create({
     data: {
       schoolId,
@@ -629,15 +649,38 @@ export async function changeStaffRoles(
       action: "STAFF_ROLES_CHANGED",
       entityType: "SchoolMembershipRole",
       entityId: membershipId,
-      details: { source: "staff_directory", ...details },
+      details: {
+        source: actingAs === "platform" ? "platform_schools" : "staff_directory",
+        ...details,
+        ...(actingAs === "platform" ? { changedByPlatform: true } : {}),
+      },
     },
   });
+  if (actingAs === "platform") {
+    await tx.platformAuditLog.create({
+      data: {
+        actorUserId,
+        action: "PLATFORM_STAFF_ROLES_CHANGED",
+        entityType: "SchoolMembershipRole",
+        entityId: membershipId,
+        details: { ...details, schoolId, ...(strandsSchool ? { leavesNoLeadership: true } : {}) },
+      },
+    });
+  }
 
   const parts = [`${target.user.fullName} now holds ${roleSentenceOf(wanted)}.`];
   if (change.added.length) parts.push(`Added: ${roleSentenceOf(change.added)}.`);
   if (change.removed.length) parts.push(`No longer: ${roleSentenceOf(change.removed)}.`);
   if (keepsParent) parts.push("Their access as a parent or guardian is untouched, because it belongs to the pupil's record.");
   if (!canSignIn) parts.push("The account cannot sign in at the moment, so this takes effect when it is brought back.");
+  if (strandsSchool) {
+    // Only reachable from the platform path: the school's own is refused above.
+    const school = await tx.school.findUnique({ where: { id: schoolId }, select: { name: true } });
+    parts.push(
+      `${school?.name ?? "This school"} now has no leadership account that can sign in, so nothing can be administered from inside it. ` +
+        "Promote somebody else, or suspend the school in Platform → Schools.",
+    );
+  }
   return { message: parts.join(" "), roles: after };
 }
 
@@ -805,5 +848,103 @@ export async function removeStaffMembership(
     message:
       `${target.user.fullName} was removed from this school and can no longer sign in to it. ` +
       `They held ${roleSentenceOf(before)}. Their account is kept — the audit log still names them, and they may be a member of another school.`,
+  };
+}
+
+// ── What the platform sees of a school's staff, and the one change it may make ──────────
+
+/** One member of staff, as the platform operator needs to see them: enough to change a role. */
+export type PlatformStaffRow = {
+  membershipId: string;
+  fullName: string;
+  email: string | null;
+  phone: string | null;
+  roles: SchoolRole[];
+  /** Whether they hold a role that lets them administer the school. */
+  isLeadership: boolean;
+  membershipStatus: "ACTIVE" | "INVITED" | "SUSPENDED";
+  userStatus: "ACTIVE" | "DISABLED";
+  canSignIn: boolean;
+  /** Whether this is one of the leadership accounts the school could not demote for itself. */
+  isLastActiveLeader: boolean;
+  /** Whether they are also a pupil's parent or guardian, whose access a role change never takes. */
+  isGuardianToo: boolean;
+};
+
+export type PlatformStaffView = {
+  schoolId: string;
+  schoolName: string;
+  schoolStatus: "ACTIVE" | "SUSPENDED";
+  staff: PlatformStaffRow[];
+  /** The roles an operator may give, with the labels the school's own screen uses. */
+  assignableRoles: Array<{ role: SchoolRole; label: string }>;
+  counts: { members: number; canSignIn: number; activeLeaders: number };
+};
+
+/**
+ * A school's staff, read by the platform rather than by the school.
+ *
+ * Read in a platform context, which row-level security admits on `SchoolMembership` for the
+ * same reason it admits the ledger: the platform is the party every school-side refusal names
+ * when it runs out of answers. "Ask the platform team" is only an honest sentence if the
+ * platform team can actually do the thing — so the last-leadership rule that stops a school
+ * demoting its own only administrator does not stop the operator, who has a way back in that
+ * the school does not: they can promote somebody else, or suspend the school.
+ *
+ * This is a narrower read than the school's own directory on purpose. An operator changing a
+ * role needs the name, the contact, the roles and whether the account can sign in; they do not
+ * need the courses, the staff numbers or the job titles, and a screen that shows less of a
+ * school's staff than the school itself sees is a screen with less to leak.
+ */
+export async function getPlatformStaffView(tx: TransactionClient, schoolId: string): Promise<PlatformStaffView | null> {
+  const school = await tx.school.findUnique({ where: { id: schoolId }, select: { id: true, name: true, status: true } });
+  if (!school) return null;
+
+  const memberships = await tx.schoolMembership.findMany({
+    where: { schoolId },
+    orderBy: [{ status: "asc" }, { user: { fullName: "asc" } }],
+    include: {
+      roles: { select: { role: true } },
+      user: { select: { id: true, fullName: true, email: true, phoneE164: true, status: true } },
+      parentProfile: { select: { id: true } },
+    },
+  });
+
+  // Typed as the row rather than `satisfies`-checked against it: `isLastActiveLeader` is
+  // decided after the loop below, from a count of these same rows, and a literal `false` here
+  // would freeze the field to the type it was first given.
+  const rows: PlatformStaffRow[] = memberships.map((membership) => {
+    const roles = rolesInOrder(membership.roles.map((row) => row.role));
+    const canSignIn = membership.status === "ACTIVE" && membership.user.status === "ACTIVE";
+    return {
+      membershipId: membership.id,
+      fullName: membership.user.fullName,
+      email: membership.user.email,
+      phone: membership.user.phoneE164,
+      roles,
+      isLeadership: roles.some((role) => role === "SCHOOL_ADMIN" || role === "HEADTEACHER"),
+      membershipStatus: membership.status,
+      userStatus: membership.user.status,
+      canSignIn,
+      isGuardianToo: membership.parentProfile !== null || roles.includes("PARENT"),
+      isLastActiveLeader: false,
+    };
+  });
+
+  // Counted from the rows just read rather than with a second query, so the flag and the count
+  // cannot disagree about the same membership: if exactly one leadership account can sign in,
+  // that account is the one the school could not demote for itself.
+  const activeLeaders = rows.filter((row) => row.isLeadership && row.canSignIn).length;
+  for (const row of rows) {
+    if (row.isLeadership && row.canSignIn && activeLeaders <= 1) row.isLastActiveLeader = true;
+  }
+
+  return {
+    schoolId: school.id,
+    schoolName: school.name,
+    schoolStatus: school.status,
+    staff: rows,
+    assignableRoles: STAFF_ASSIGNABLE_ROLES.map((role) => ({ role, label: ROLE_LABELS[role] })),
+    counts: { members: rows.length, canSignIn: rows.filter((row) => row.canSignIn).length, activeLeaders },
   };
 }
